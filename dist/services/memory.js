@@ -1,0 +1,181 @@
+/**
+ * Memory System for Cray Code.
+ *
+ * Mirrors Claude Code's memory/ directory design.
+ * Persistent memory stored as markdown files in .cray/memory/:
+ *   user/        — user preferences, role, knowledge
+ *   project/     — project decisions, constraints, ongoing work
+ *   feedback/    — user corrections, confirmed approaches
+ *   reference/   — pointers to external resources (docs, dashboards, etc.)
+ *
+ * Memories are auto-injected into the system prompt on each turn.
+ */
+import { existsSync, readFileSync, readdirSync, mkdirSync, writeFileSync, unlinkSync } from 'fs';
+import { join, basename } from 'path';
+import { homedir } from 'os';
+// ─── Directory Resolution ──────────────────────────────────────────
+export function getMemoryDirectories(projectRoot) {
+    const dirs = [];
+    // Global memory: ~/.cray/memory/
+    const globalDir = join(homedir(), '.cray', 'memory');
+    if (existsSync(globalDir))
+        dirs.push(globalDir);
+    // Project memory: <project>/.cray/memory/
+    if (projectRoot) {
+        const projectDir = join(projectRoot, '.cray', 'memory');
+        if (existsSync(projectDir))
+            dirs.push(projectDir);
+    }
+    return dirs;
+}
+function getTypeDir(base, type) {
+    return join(base, type);
+}
+// ─── Load All Memories ─────────────────────────────────────────────
+export function loadAllMemories(projectRoot) {
+    const dirs = getMemoryDirectories(projectRoot);
+    const entries = [];
+    for (const dir of dirs) {
+        for (const type of ['user', 'project', 'feedback', 'reference']) {
+            const typeDir = join(dir, type);
+            if (!existsSync(typeDir))
+                continue;
+            try {
+                for (const file of readdirSync(typeDir)) {
+                    if (!file.endsWith('.md'))
+                        continue;
+                    const filePath = join(typeDir, file);
+                    try {
+                        const content = readFileSync(filePath, 'utf-8');
+                        const entry = parseMemoryFile(file, content, filePath, type);
+                        if (entry)
+                            entries.push(entry);
+                    }
+                    catch { /* skip unreadable */ }
+                }
+            }
+            catch { /* skip unreadable dir */ }
+        }
+    }
+    return entries;
+}
+/** Build the memory prompt block injected into system prompt */
+export function buildMemoryPrompt(projectRoot) {
+    const entries = loadAllMemories(projectRoot);
+    if (entries.length === 0)
+        return '';
+    // Group by type
+    const byType = {};
+    for (const e of entries) {
+        (byType[e.type] ??= []).push(e);
+    }
+    const lines = [];
+    lines.push('─── Persistent Memory ───');
+    lines.push('');
+    const labels = {
+        user: 'About You (user profile)',
+        project: 'Project Context',
+        feedback: 'Feedback & Preferences',
+        reference: 'External References',
+    };
+    for (const [type, mems] of Object.entries(byType)) {
+        lines.push(`[${labels[type] || type}]`);
+        for (const m of mems.slice(0, 5)) {
+            lines.push(`- ${m.description}`);
+        }
+        lines.push('');
+    }
+    lines.push(`(${entries.length} total memories loaded)`);
+    return lines.join('\n');
+}
+/** Build a single memory entry' full content for tool display */
+export function buildMemoryContentPrompt(projectRoot) {
+    const entries = loadAllMemories(projectRoot);
+    if (entries.length === 0)
+        return '';
+    const lines = ['MEMORY CONTEXT:', ''];
+    for (const e of entries) {
+        lines.push(`--- ${e.type}: ${e.name} ---`);
+        lines.push(e.content.slice(0, 500));
+        lines.push('');
+    }
+    return lines.join('\n');
+}
+// ─── Save / Create ─────────────────────────────────────────────────
+export function saveMemory(type, name, description, content, projectRoot) {
+    const baseDir = projectRoot
+        ? join(projectRoot, '.cray', 'memory')
+        : join(homedir(), '.cray', 'memory');
+    const typeDir = join(baseDir, type);
+    mkdirSync(typeDir, { recursive: true });
+    const safeName = name.replace(/[^a-zA-Z0-9一-鿿_-]/g, '-');
+    const filePath = join(typeDir, `${safeName}.md`);
+    const frontmatter = [
+        '---',
+        `name: ${safeName}`,
+        `description: ${description}`,
+        `type: ${type}`,
+        '---',
+        '',
+        content,
+    ].join('\n');
+    writeFileSync(filePath, frontmatter, 'utf-8');
+    return { success: true, message: `Memory "${name}" saved as ${type}.`, path: filePath };
+}
+export function deleteMemory(type, name, projectRoot) {
+    const dirs = getMemoryDirectories(projectRoot);
+    for (const dir of dirs) {
+        const filePath = join(dir, type, `${name}.md`);
+        if (existsSync(filePath)) {
+            unlinkSync(filePath);
+            return { success: true, message: `Memory "${name}" deleted.` };
+        }
+    }
+    return { success: false, message: `Memory "${name}" not found.` };
+}
+export function listMemories(projectRoot) {
+    return loadAllMemories(projectRoot);
+}
+// ─── Memory Injection Hint for System Prompt ──────────────────────
+export function getMemoryInjectionHint() {
+    return [
+        'You have access to a persistent memory system.',
+        `Memories are stored in ~/.cray/memory/ and <project>/.cray/memory/.`,
+        'Types: user (about the user), project (project context), feedback (preferences), reference (external refs).',
+        'When the user says "remember this" or gives feedback about how to work, SAVE IT using the memory tool.',
+        'When relevant, recall memories to personalize responses.',
+    ].join('\n');
+}
+// ─── Parser ───────────────────────────────────────────────────────
+function parseMemoryFile(filename, content, filePath, type) {
+    let name = basename(filename, '.md');
+    let description = '';
+    if (content.startsWith('---')) {
+        const endIdx = content.indexOf('---', 3);
+        if (endIdx > 0) {
+            const fm = content.slice(3, endIdx).trim();
+            for (const line of fm.split('\n')) {
+                const ci = line.indexOf(':');
+                if (ci < 0)
+                    continue;
+                const k = line.slice(0, ci).trim();
+                const v = line.slice(ci + 1).trim().replace(/^["']|["']$/g, '');
+                if (k === 'name')
+                    name = v || name;
+                if (k === 'description')
+                    description = v;
+            }
+        }
+    }
+    if (!description) {
+        description = content
+            .replace(/^---[\s\S]*?---/, '')
+            .trim()
+            .split('\n')
+            .find((l) => l.trim() && !l.startsWith('#'))
+            ?.trim()
+            .slice(0, 80) || name;
+    }
+    return { type, name, description, content, path: filePath };
+}
+//# sourceMappingURL=memory.js.map

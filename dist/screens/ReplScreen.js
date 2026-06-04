@@ -1,0 +1,1026 @@
+import { jsxs as _jsxs, jsx as _jsx, Fragment as _Fragment } from "react/jsx-runtime";
+/**
+ * ReplScreen — React/Ink REPL for Cray Code.
+ *
+ * Features:
+ *   - Streaming thinking display (collapsible "Thought for Xs" block)
+ *   - Real-time tool call display with spinner
+ *   - Up/Down arrow key history navigation
+ *   - Clipboard paste support (text + image paths)
+ *   - Escape to cancel, Ctrl+C to cancel or exit
+ */
+import React, { useState, useEffect, useRef, useCallback } from 'react';
+import { render, Text, Box, useInput, useApp, Static } from 'ink';
+import { existsSync, readFileSync, mkdirSync, writeFileSync, statSync } from 'fs';
+import { join, basename } from 'path';
+import { homedir } from 'os';
+import { ThinkingBlock } from '../components/ThinkingBlock.js';
+import { PermissionPrompt } from '../components/PermissionPrompt.js';
+import { WELCOME_MESSAGE } from '../branding/logo.js';
+import { getAllCommands } from '../commands/registry.js';
+import { isBtwInput, extractBtwQuestion, runSideQuestion } from '../utils/sideQuestion.js';
+import { queryStream, setPermissionResolver } from '../queryStream.js';
+import { PluginManager } from '../components/PluginManager.js';
+import { TrustDialog, isDirectoryTrusted, trustDirectory } from '../components/TrustDialog.js';
+import { recordMessages, getCurrentSessionId, flushSessionStorageSync, saveLastSessionSync } from '../services/sessionStorage.js';
+import HtmlRenderer from '../components/HtmlRenderer.js';
+const IMAGE_EXT_MAP = {
+    png: 'image/png',
+    jpg: 'image/jpeg',
+    jpeg: 'image/jpeg',
+    gif: 'image/gif',
+    webp: 'image/webp',
+    svg: 'image/svg+xml',
+    bmp: 'image/bmp',
+};
+function detectMediaType(filePath) {
+    const ext = filePath.split('.').pop()?.toLowerCase() ?? '';
+    return IMAGE_EXT_MAP[ext] ?? 'image/png';
+}
+/** Check if a file path points to an existing image file */
+function checkImagePath(text) {
+    const path = text.trim().replace(/^["']|["']$/g, '');
+    if (!path)
+        return null;
+    const ext = path.split('.').pop()?.toLowerCase();
+    if (!ext || !IMAGE_EXT_MAP[ext])
+        return null;
+    try {
+        if (existsSync(path) && statSync(path).isFile())
+            return path;
+    }
+    catch { /* not found */ }
+    return null;
+}
+/** Read an image file and return base64 data */
+function readImageAsBase64(filePath) {
+    const buffer = readFileSync(filePath);
+    return {
+        data: buffer.toString('base64'),
+        mediaType: detectMediaType(filePath),
+    };
+}
+const InputArea = ({ loadingRef, askStateRef, onEnter, onEscape, onCancel, onSideQuestion, setAskState, onToggleTools, onForceExit, attachments, onAttach, onRemoveAttachment, history, histIdx, draftBeforeNav, setHistIdx, setDraftBeforeNav }) => {
+    const cmds = useRef(getAllCommands());
+    // ─── Mutable ref for input state — ALWAYS reads latest, no stale closure ──
+    const stateRef = useRef({ val: '', cursor: 0 });
+    const [, forceRender] = useState(0);
+    const { val, cursor } = stateRef.current;
+    // ─── Debounced suggestions: only recompute 100ms after typing stops ──
+    const [suggestions, setSuggestions] = useState([]);
+    const [selIdx, setSelIdx] = useState(-1);
+    const debounceRef = useRef();
+    useEffect(() => {
+        clearTimeout(debounceRef.current);
+        debounceRef.current = setTimeout(() => {
+            let items;
+            if (val === '/')
+                items = cmds.current.filter(c => c.userInvocable).map(c => c.name);
+            else if (val.startsWith('/') && !val.includes(' ')) {
+                const partial = val.slice(1);
+                items = cmds.current.filter(c => c.userInvocable && c.name.startsWith(partial)).map(c => c.name);
+            }
+            else
+                items = [];
+            setSuggestions(items);
+            setSelIdx(items.length > 0 ? 0 : -1);
+        }, 100);
+        return () => clearTimeout(debounceRef.current);
+    }, [val]);
+    useInput((input, key) => {
+        const curAsk = askStateRef.current;
+        // ─── Permission prompt active — intercept Y/A/N/Esc ─────────────
+        if (curAsk) {
+            if (key.escape) {
+                setAskState(null);
+                curAsk.resolve('deny');
+                return;
+            }
+            const ch = input.toLowerCase();
+            if (ch === 'y') {
+                setAskState(null);
+                curAsk.resolve('allow');
+                return;
+            }
+            if (ch === 'a') {
+                setAskState(null);
+                curAsk.resolve('allowAll');
+                return;
+            }
+            if (ch === 'n') {
+                setAskState(null);
+                curAsk.resolve('deny');
+                return;
+            }
+            return;
+        }
+        const loading = loadingRef.current;
+        const s = stateRef.current; // always the latest
+        // Escape
+        if (key.escape) {
+            if (suggestions.length > 0) {
+                s.val = '';
+                s.cursor = 0;
+                forceRender(n => n + 1);
+                return;
+            }
+            if (s.val) {
+                s.val = '';
+                s.cursor = 0;
+                forceRender(n => n + 1);
+                return;
+            }
+            onEscape();
+            return;
+        }
+        // Ctrl+C — always force exit the process
+        if (input === '\x03') {
+            onForceExit();
+            return;
+        }
+        // Up/Down arrows — suggestion navigation (when suggestions showing)
+        if (key.upArrow && suggestions.length > 0) {
+            setSelIdx(prev => (prev > 0 ? prev - 1 : suggestions.length - 1));
+            return;
+        }
+        if (key.downArrow && suggestions.length > 0) {
+            setSelIdx(prev => (prev < suggestions.length - 1 ? prev + 1 : 0));
+            return;
+        }
+        // Up/Down arrows — history navigation (when no suggestions)
+        if (key.upArrow && history.length > 0) {
+            if (histIdx === -1) {
+                setDraftBeforeNav(s.val);
+            }
+            const nextIdx = Math.min(histIdx + 1, history.length - 1);
+            if (nextIdx >= 0 && nextIdx !== histIdx) {
+                s.val = history[nextIdx] ?? '';
+                s.cursor = s.val.length;
+                setHistIdx(nextIdx);
+                forceRender(n => n + 1);
+            }
+            return;
+        }
+        if (key.downArrow && history.length > 0) {
+            if (histIdx > 0) {
+                const nextIdx = histIdx - 1;
+                s.val = history[nextIdx] ?? '';
+                s.cursor = s.val.length;
+                setHistIdx(nextIdx);
+            }
+            else {
+                // Restore draft
+                s.val = draftBeforeNav;
+                s.cursor = s.val.length;
+                setHistIdx(-1);
+            }
+            forceRender(n => n + 1);
+            return;
+        }
+        // Tab → cycle suggestion
+        if (key.tab && suggestions.length > 1) {
+            setSelIdx(prev => (prev + 1) % suggestions.length);
+            return;
+        }
+        // During loading: only /btw is accepted
+        if (loading) {
+            if (key.return) {
+                if (s.val.trim() && isBtwInput(s.val.trim())) {
+                    onSideQuestion(s.val.trim());
+                    s.val = '';
+                    s.cursor = 0;
+                    forceRender(n => n + 1);
+                }
+                return;
+            }
+            if (key.leftArrow) {
+                s.cursor = Math.max(0, s.cursor - 1);
+                forceRender(n => n + 1);
+                return;
+            }
+            if (key.rightArrow) {
+                s.cursor = Math.min(s.val.length, s.cursor + 1);
+                forceRender(n => n + 1);
+                return;
+            }
+            if (key.backspace || key.delete) {
+                if (key.delete && s.cursor === 0) {
+                    if (s.cursor < s.val.length) {
+                        s.val = s.val.slice(0, s.cursor) + s.val.slice(s.cursor + 1);
+                        forceRender(n => n + 1);
+                    }
+                }
+                else {
+                    if (s.cursor > 0) {
+                        s.val = s.val.slice(0, s.cursor - 1) + s.val.slice(s.cursor);
+                        s.cursor--;
+                        forceRender(n => n + 1);
+                    }
+                }
+                return;
+            }
+            if (input && !key.ctrl && !key.meta) {
+                const candidate = s.val + input;
+                if (candidate.startsWith('/')) {
+                    s.val = candidate;
+                    s.cursor = candidate.length;
+                    forceRender(n => n + 1);
+                }
+                return;
+            }
+            return;
+        }
+        // Enter
+        if (key.return) {
+            if (suggestions.length > 0 && selIdx >= 0) {
+                const line = s.val.trim();
+                const exactMatch = line.startsWith('/') && cmds.current.some(cmd => cmd.userInvocable && `/${cmd.name}` === line);
+                if (!exactMatch) {
+                    const selected = suggestions[selIdx];
+                    const cmd = cmds.current.find(cmd => cmd.name === selected);
+                    const hint = cmd?.argumentHint ? ` ${cmd.argumentHint}` : '';
+                    s.val = `/${selected}${hint ? ' ' : ''}`;
+                    s.cursor = s.val.length;
+                    forceRender(n => n + 1);
+                    return;
+                }
+            }
+            const trimmed = s.val.trim();
+            if (trimmed) {
+                onEnter(trimmed);
+                s.val = '';
+                s.cursor = 0;
+                setHistIdx(-1);
+                forceRender(n => n + 1);
+            }
+            return;
+        }
+        // Left/Right arrows — cursor movement
+        if (key.leftArrow) {
+            s.cursor = Math.max(0, s.cursor - 1);
+            forceRender(n => n + 1);
+            return;
+        }
+        if (key.rightArrow) {
+            s.cursor = Math.min(s.val.length, s.cursor + 1);
+            forceRender(n => n + 1);
+            return;
+        }
+        // Home (Ctrl+A) / End (Ctrl+E)
+        if ((key.ctrl && input === 'a')) {
+            s.cursor = 0;
+            forceRender(n => n + 1);
+            return;
+        }
+        if ((key.ctrl && input === 'e')) {
+            s.cursor = s.val.length;
+            forceRender(n => n + 1);
+            return;
+        }
+        // Backspace / Delete — unified to handle Windows terminals where Backspace
+        // sends Delete sequence (\x1b[3~) instead of \x7f, causing Ink to set
+        // key.delete=true instead of key.backspace=true for the physical Backspace key.
+        if (key.backspace || key.delete) {
+            if (key.delete && s.cursor === 0) {
+                // At position 0 with explicit Delete key — delete forward
+                if (s.cursor < s.val.length) {
+                    s.val = s.val.slice(0, s.cursor) + s.val.slice(s.cursor + 1);
+                    forceRender(n => n + 1);
+                }
+            }
+            else if (s.cursor > 0) {
+                // Default: delete character before cursor (backspace behavior)
+                // Handles both actual Backspace and Windows-mapped Backspace->Delete
+                s.val = s.val.slice(0, s.cursor - 1) + s.val.slice(s.cursor);
+                s.cursor--;
+                forceRender(n => n + 1);
+            }
+            else if (s.val.length === 0 && attachments.length > 0) {
+                // Empty input + attachments: remove the last attachment
+                onRemoveAttachment(attachments.length - 1);
+            }
+            return;
+        }
+        // Toggle collapsed tool sections
+        if (input === 'e' && !loading && s.val === '') {
+            onToggleTools();
+            return;
+        }
+        // Normal text input — insert at cursor position (into ref, always latest)
+        if (input && !key.ctrl && !key.meta) {
+            // If navigating history, typing resets to fresh input state
+            if (histIdx !== -1)
+                setHistIdx(-1);
+            s.val = s.val.slice(0, s.cursor) + input + s.val.slice(s.cursor);
+            s.cursor += input.length;
+            forceRender(n => n + 1);
+            // Auto-detect pasted file paths that point to existing image files.
+            // Check the last "word" in the buffer (after a space or the whole string).
+            const words = s.val.split(/[\s,;]+/);
+            const lastWord = words[words.length - 1];
+            if (lastWord && lastWord.length > 3) {
+                const imgPath = checkImagePath(lastWord);
+                if (imgPath && !attachments.some(a => a.path === imgPath)) {
+                    onAttach(imgPath);
+                    // Remove the path text from buffer since it's now an attachment
+                    const lastIdx = s.val.lastIndexOf(lastWord);
+                    if (lastIdx >= 0) {
+                        s.val = s.val.slice(0, lastIdx) + s.val.slice(lastIdx + lastWord.length);
+                        s.cursor = Math.min(s.cursor, s.val.length);
+                    }
+                }
+            }
+        }
+    });
+    return (_jsxs(Box, { flexDirection: "column", children: [suggestions.length > 0 && (_jsxs(Box, { flexDirection: "column", marginBottom: 1, borderStyle: "round", borderColor: "#636E72", paddingLeft: 1, paddingRight: 1, children: [_jsx(Box, { marginBottom: 1, children: _jsxs(Text, { dimColor: true, bold: true, children: ["Commands (", suggestions.length, ")"] }) }), suggestions.map((name, i) => {
+                        const cmd = cmds.current.find(c => c.name === name);
+                        const hint = cmd?.argumentHint ? ` ${cmd.argumentHint}` : '';
+                        const desc = cmd?.description ?? '';
+                        return (_jsxs(Box, { children: [_jsxs(Text, { color: i === selIdx ? '#00B894' : '#A29BFE', bold: true, children: [i === selIdx ? '> ' : '  ', "/", name, hint] }), _jsxs(Text, { dimColor: true, children: ["  \u2014 ", desc] })] }, name));
+                    })] })), attachments.length > 0 && (_jsxs(Box, { flexDirection: "column", marginBottom: 1, borderStyle: "round", borderColor: "#FDCB6E", paddingLeft: 1, paddingRight: 1, children: [_jsx(Box, { marginBottom: 1, children: _jsxs(Text, { bold: true, color: "#FDCB6E", children: ["Attachments (", attachments.length, ")"] }) }), attachments.map((att, i) => (_jsxs(Box, { children: [_jsxs(Text, { color: "#00B894", children: ["  \uD83D\uDCCE ", att.displayName] }), _jsxs(Text, { dimColor: true, children: ["  (", (att.size / 1024).toFixed(1), "KB)"] }), _jsx(Text, { color: "#E17055", bold: true, children: "  [x]" }), _jsx(Text, { dimColor: true, children: "  remove" })] }, i)))] })), _jsx(Box, { children: _jsx(Text, { dimColor: true, children: '─'.repeat(80) }) }), _jsxs(Box, { children: [_jsx(Text, { color: "#6C5CE7", bold: true, children: "Cray> " }), val.length === 0 && attachments.length === 0 ? (_jsx(Text, { color: "#636E72", dimColor: true, children: "Type a message\u2026 (Ctrl+E to exit)" })) : (_jsxs(_Fragment, { children: [_jsx(Text, { children: val.slice(0, cursor) }), _jsx(Text, { inverse: true, children: val[cursor] || ' ' }), _jsx(Text, { children: val.slice(cursor + 1) })] }))] }), _jsx(Box, { children: _jsx(Text, { dimColor: true, children: '─'.repeat(80) }) })] }));
+};
+/** Persistent history across sessions — saved to ~/.cray/history.json */
+function useHistory() {
+    const historyPath = join(homedir(), '.cray', 'history.json');
+    // Load existing
+    let saved = [];
+    if (existsSync(historyPath)) {
+        try {
+            saved = JSON.parse(readFileSync(historyPath, 'utf-8'));
+        }
+        catch {
+            saved = [];
+        }
+    }
+    const [history, setHistory] = useState(saved);
+    const [histIdx, setHistIdx] = useState(-1); // -1 = at bottom, typing fresh
+    const [draftBeforeNav, setDraftBeforeNav] = useState('');
+    const push = useCallback((entry) => {
+        if (!entry.trim())
+            return;
+        setHistory((prev) => {
+            const next = [entry, ...prev.filter((h) => h !== entry)].slice(0, 200);
+            // Persist
+            try {
+                mkdirSync(join(homedir(), '.cray'), { recursive: true });
+                writeFileSync(historyPath, JSON.stringify(next, null, 2), 'utf-8');
+            }
+            catch { /* non-fatal */ }
+            return next;
+        });
+    }, []);
+    return { history, histIdx, draftBeforeNav, push, setHistIdx, setDraftBeforeNav };
+}
+const ReplScreen = ({ cray, initialPrompt }) => {
+    const [messages, setMessages] = useState([]);
+    const [loading, setLoading] = useState(false);
+    const [cancelling, setCancelling] = useState(false);
+    const [error, setError] = useState(null);
+    const [turns, setTurns] = useState(0);
+    const [showWelcome, setShowWelcome] = useState(true);
+    const [verifying, setVerifying] = useState(false);
+    // ─── Attachment state ─────────────────────────────────────────────
+    const [attachments, setAttachments] = useState([]);
+    const attachFile = useCallback((filePath) => {
+        try {
+            if (!existsSync(filePath))
+                return;
+            const st = statSync(filePath);
+            if (!st.isFile())
+                return;
+            setAttachments(prev => {
+                if (prev.some(a => a.path === filePath))
+                    return prev; // dedup
+                return [...prev, {
+                        path: filePath,
+                        mediaType: detectMediaType(filePath),
+                        displayName: basename(filePath),
+                        size: st.size,
+                    }];
+            });
+        }
+        catch { /* skip invalid */ }
+    }, []);
+    const removeAttachment = useCallback((index) => {
+        setAttachments(prev => prev.filter((_, i) => i !== index));
+    }, []);
+    // ─── History ──────────────────────────────────────────────────────
+    const { history, histIdx, draftBeforeNav, push, setHistIdx, setDraftBeforeNav } = useHistory();
+    // ─── Permission state ──────────────────────────────────────────────
+    const [permissionMode, setPermissionMode] = useState('default');
+    const [askState, setAskState] = useState(null);
+    // Ref to avoid stale-closure issues during heavy re-rendering (streaming)
+    const askStateRef = useRef(askState);
+    const loadingRef = useRef(false);
+    askStateRef.current = askState;
+    // Live streaming state — minimal, no per-token updates to avoid flickering
+    const [thinking, setThinking] = useState(false);
+    const [toolCount, setToolCount] = useState(0);
+    // ─── Spinner animation — Ink-native, never null, text-only changes ──
+    const SPINNER_FRAMES = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+    const [spinnerTick, setSpinnerTick] = useState(0);
+    const idleRef = useRef(true);
+    useEffect(() => {
+        const active = loading || verifying || cancelling;
+        if (!active) {
+            idleRef.current = true;
+            setSpinnerTick(0);
+            return;
+        }
+        idleRef.current = false;
+        const iv = setInterval(() => setSpinnerTick(t => t + 1), 100);
+        return () => clearInterval(iv);
+    }, [loading, verifying, cancelling]);
+    const spinnerLabel = idleRef.current ? '' : (() => {
+        const frame = SPINNER_FRAMES[spinnerTick % SPINNER_FRAMES.length];
+        if (cancelling)
+            return `${frame} Cancelling...`;
+        if (verifying)
+            return `${frame} Verifying...`;
+        const tools = toolCount > 0 ? ` (${toolCount} tools)` : '';
+        return `${frame} Processing...${tools}`;
+    })();
+    // ─── Trust dialog at startup ────────────────────────────────────
+    const cwd = cray.toolContext?.cwd ?? process.cwd();
+    const [trustConfirmed, setTrustConfirmed] = useState(false);
+    const [trustChecking, setTrustChecking] = useState(true);
+    useEffect(() => {
+        // Check after mount so cwd is definitely available
+        if (isDirectoryTrusted(cwd)) {
+            setTrustConfirmed(true);
+        }
+        setTrustChecking(false);
+    }, [cwd]);
+    // ─── Plugin manager overlay ────────────────────────────────────
+    const [showPluginManager, setShowPluginManager] = useState(false);
+    // ─── Side question (/btw) state ──────────────────────────────────
+    const [sideQActive, setSideQActive] = useState(false);
+    const [sideQResponse, setSideQResponse] = useState(null);
+    const [sideQError, setSideQError] = useState(null);
+    const [sideQQuestion, setSideQQuestion] = useState('');
+    const sideQAbortRef = useRef(null);
+    // Historical tool sections: collapsed by default, toggle with 'e'
+    const [toolsExpanded, setToolsExpanded] = useState(false);
+    const abortRef = useRef(null);
+    const messagesRef = useRef([]);
+    messagesRef.current = messages;
+    const streamTextsRef = useRef({});
+    const { exit } = useApp();
+    const handleCancel = useCallback(() => {
+        if (!loadingRef.current || cancelling)
+            return;
+        setCancelling(true);
+        abortRef.current?.abort();
+    }, [cancelling]);
+    const handleForceExit = useCallback(() => {
+        // Sync-flush session data before process.exit(0)
+        try {
+            const sId = getCurrentSessionId();
+            if (sId) {
+                flushSessionStorageSync();
+                const cwd = cray.toolContext?.cwd ?? process.cwd();
+                saveLastSessionSync({ sessionId: sId, cwd, updatedAt: new Date().toISOString() });
+            }
+        }
+        catch { /* best-effort */ }
+        process.exit(0);
+    }, [cray]);
+    // ─── Side question (/btw) submission ─────────────────────────────
+    const submitSideQuestion = useCallback(async (question) => {
+        if (!question.trim() || sideQActive)
+            return;
+        setSideQActive(true);
+        setSideQResponse(null);
+        setSideQError(null);
+        setSideQQuestion(question);
+        const ctx = cray.toolContext;
+        if (!ctx) {
+            setSideQError('Context not initialized');
+            setSideQActive(false);
+            return;
+        }
+        // Build cache-safe params from current context
+        const systemPrompt = ctx.systemPromptParts?.join('\n') ?? '';
+        const userContext = `Working directory: ${ctx.cwd}\nDate: ${new Date().toISOString().split('T')[0]}`;
+        const systemContext = `Platform: ${process.platform}`;
+        const cacheSafeParams = {
+            systemPrompt,
+            userContext,
+            systemContext,
+            toolUseContext: ctx,
+            forkContextMessages: [...(ctx.messages ?? [])],
+        };
+        try {
+            const result = await runSideQuestion({
+                question,
+                cacheSafeParams,
+            });
+            setSideQResponse(result.response ?? '(No response received)');
+        }
+        catch (err) {
+            setSideQError(err.message || 'Side question failed');
+        }
+        finally {
+            setSideQActive(false);
+        }
+    }, [cray, sideQActive]);
+    // Dismiss side question result
+    const dismissSideQuestion = useCallback(() => {
+        setSideQResponse(null);
+        setSideQError(null);
+        setSideQQuestion('');
+    }, []);
+    const sendMessage = useCallback(async (userInput) => {
+        if (loadingRef.current || (!userInput.trim() && attachments.length === 0))
+            return;
+        if (userInput.trim())
+            push(userInput);
+        setShowWelcome(false);
+        loadingRef.current = true;
+        setLoading(true);
+        setCancelling(false);
+        setVerifying(false);
+        setError(null);
+        setToolCount(0);
+        setThinking(false);
+        // Build user message content: text + image blocks
+        const currentAtts = [...attachments];
+        setAttachments([]); // clear after capturing
+        let userContent = userInput;
+        if (currentAtts.length > 0) {
+            const blocks = [];
+            if (userInput.trim()) {
+                blocks.push({ type: 'text', text: userInput });
+            }
+            for (const att of currentAtts) {
+                try {
+                    const img = readImageAsBase64(att.path);
+                    blocks.push({
+                        type: 'image',
+                        source: { type: 'base64', media_type: img.mediaType, data: img.data },
+                    });
+                }
+                catch {
+                    blocks.push({ type: 'text', text: `\n[Image failed to load: ${att.displayName}]` });
+                }
+            }
+            userContent = blocks;
+        }
+        const userMsg = { role: 'user', id: `u-${Date.now()}`, timestamp: Date.now(), content: userContent };
+        setMessages((prev) => [...prev, userMsg]);
+        // Persist user message immediately
+        const sId = getCurrentSessionId();
+        if (sId) {
+            recordMessages(cray.toolContext?.cwd ?? process.cwd(), sId, [userMsg]);
+        }
+        const ctx = cray.toolContext;
+        if (!ctx) {
+            setError('Context not initialized');
+            setLoading(false);
+            return;
+        }
+        // Set context.messages to previous history (excluding the current userMsg,
+        // which historyToConversation will append as the prompt/userContent).
+        ctx.messages = messagesRef.current.slice(0, -1);
+        ctx.permissionContext.mode = permissionMode;
+        const ac = new AbortController();
+        abortRef.current = ac;
+        ctx.abortSignal = ac.signal;
+        // Wire up permission resolver (called from inside queryStream)
+        setPermissionResolver(async (toolName, message) => {
+            return new Promise((resolve) => {
+                setAskState({ toolName, message, resolve });
+            });
+        });
+        // Streaming callbacks — show progress in real-time
+        const cbs = {
+            onThinking(_text, _turn) { setThinking(true); },
+            onText(text, _turn) {
+                // Accumulate streaming text, add as assistant message every ~200 chars
+                const accKey = `stream-text-${_turn}`;
+                const prev = streamTextsRef.current[accKey] || '';
+                streamTextsRef.current[accKey] = prev + text;
+                const accumulated = streamTextsRef.current[accKey];
+                if (accumulated.length >= 200 || (text.includes('\n') && accumulated.trim())) {
+                    const id = `msg-${accKey}`;
+                    setMessages((prevMsgs) => {
+                        if (prevMsgs.some((m) => m.id === id))
+                            return prevMsgs;
+                        return [...prevMsgs, {
+                                role: 'assistant',
+                                id,
+                                timestamp: Date.now(),
+                                model: '',
+                                stopReason: 'end_turn',
+                                usage: { inputTokens: 0, outputTokens: 0 },
+                                content: [{ type: 'text', text: accumulated }],
+                            }];
+                    });
+                    delete streamTextsRef.current[accKey];
+                }
+            },
+        };
+        try {
+            // ─── Async generator: for-await event loop (Claude Code pattern) ──
+            const queryInput = { prompt: userInput, context: ctx, maxTurns: 200 };
+            if (currentAtts.length > 0) {
+                queryInput.userContent = userContent;
+            }
+            for await (const event of queryStream(queryInput, cbs)) {
+                if (ac.signal.aborted)
+                    break;
+                onQueryEvent(event);
+            }
+        }
+        catch (err) {
+            if (err.name === 'AbortError') {
+                setError('Operation cancelled.');
+            }
+            else {
+                setError(err.message);
+            }
+        }
+        finally {
+            loadingRef.current = false;
+            setLoading(false);
+            setCancelling(false);
+            setVerifying(false);
+            setThinking(false);
+            setToolCount(0);
+            abortRef.current = null;
+            setPermissionResolver(null);
+        }
+    }, [cray, push, permissionMode, attachments]);
+    // ─── onQueryEvent: show progress in real-time ──
+    const onQueryEvent = useCallback((event) => {
+        switch (event.type) {
+            case 'tool_start': {
+                setToolCount((prev) => prev + 1);
+                // Show tool execution start
+                const name = getToolDisplayName(event.toolName, event.input) || event.toolName;
+                const id = `tool-${event.toolId}-start`;
+                setMessages((prev) => {
+                    if (prev.some((m) => m.id === id))
+                        return prev;
+                    return [...prev, {
+                            role: 'system',
+                            id,
+                            timestamp: Date.now(),
+                            content: `  ${name}`,
+                        }];
+                });
+                break;
+            }
+            case 'tool_end': {
+                // Show tool result with completion status
+                const status = event.isError ? ' ❌' : ' ✅';
+                const id = `tool-${event.toolId}-end`;
+                setMessages((prev) => {
+                    if (prev.some((m) => m.id === id))
+                        return prev;
+                    return [...prev, {
+                            role: 'system',
+                            id,
+                            timestamp: Date.now(),
+                            content: `  ${event.toolName}${status}`,
+                        }];
+                });
+                break;
+            }
+            case 'turn_end':
+                setTurns(event.turn);
+                break;
+            case 'error':
+                setError(event.message);
+                break;
+            case 'verification':
+                if (event.phase === 'start') {
+                    setVerifying(true);
+                    setMessages((prev) => [...prev, {
+                            role: 'system',
+                            id: `verify-${Date.now()}`,
+                            timestamp: Date.now(),
+                            content: '  🔍 Verifying changes...',
+                        }]);
+                }
+                else {
+                    setVerifying(false);
+                    setMessages((prev) => [...prev, {
+                            role: 'system',
+                            id: `verify-done-${Date.now()}`,
+                            timestamp: Date.now(),
+                            content: '  ✅ Verification complete',
+                        }]);
+                }
+                break;
+            case 'done': {
+                const newMsgs = event.messages;
+                // Only add new assistant + user messages, not system messages
+                const realMsgs = newMsgs.filter((m) => m.role === 'assistant' || m.role === 'user');
+                setMessages((prev) => {
+                    const ids = new Set(prev.map((m) => m.id));
+                    return [...prev, ...realMsgs.filter((m) => !ids.has(m.id))];
+                });
+                setTurns(event.totalTurns);
+                if (newMsgs.length > 0) {
+                    const ctx = cray.toolContext;
+                    if (ctx) {
+                        const existingIds = new Set(ctx.messages.map((m) => m.id));
+                        ctx.messages.push(...newMsgs.filter((m) => !existingIds.has(m.id)));
+                    }
+                }
+                const sessionId = getCurrentSessionId();
+                if (sessionId && newMsgs.length > 0) {
+                    const cwd = cray.toolContext?.cwd ?? process.cwd();
+                    recordMessages(cwd, sessionId, newMsgs);
+                }
+                break;
+            }
+            default:
+                break;
+        }
+    }, [cray]);
+    /** Get human-readable tool call display */
+    function getToolDisplayName(name, input) {
+        switch (name) {
+            case 'read': return `Read ${input?.file_path?.split(/[/\\\\]/).pop() || 'file'}`;
+            case 'write': return `Write ${input?.file_path?.split(/[/\\\\]/).pop() || 'file'}`;
+            case 'edit': return `Edit ${input?.file_path?.split(/[/\\\\]/).pop() || 'file'}`;
+            case 'bash': return `$ ${(input?.command || '').slice(0, 60)}`;
+            case 'glob': return `Glob ${input?.pattern || ''}`;
+            case 'grep': return `Grep "${(input?.pattern || '').slice(0, 40)}"`;
+            case 'web_search': return `Search: ${(input?.query || '').slice(0, 40)}`;
+            case 'web_fetch': return `Fetch: ${(input?.url || '').slice(0, 40)}`;
+            case 'agent': return `Agent: ${input?.description || ''}`;
+            default: return name;
+        }
+    }
+    // ─── Enter handler for InputArea ─────────────────────────────────
+    const handleEnter = useCallback((val) => {
+        setShowWelcome(false);
+        // Clear side question on any new input
+        if (sideQResponse || sideQError)
+            dismissSideQuestion();
+        // /btw
+        if (isBtwInput(val)) {
+            const question = extractBtwQuestion(val);
+            if (question) {
+                push(val);
+                submitSideQuestion(question);
+            }
+            return;
+        }
+        // /plugin overlays
+        if (val === '/plugin' || val === '/plugins' || val === '/marketplace') {
+            setShowPluginManager(true);
+            return;
+        }
+        // /compact
+        if (val === '/compact' || val.startsWith('/compact ')) {
+            const keepArg = val.split(/\s+/)[1];
+            const keepTurns = keepArg ? parseInt(keepArg, 10) || 3 : 3;
+            const result = cray.compact({ keepLastTurns: keepTurns });
+            setMessages(result.messages);
+            const msg = `Context compacted: ${result.removedCount} msgs → ${result.keptCount} kept (saved ~${result.estimatedTokensSaved} tokens). Keeping last ${keepTurns} turns.`;
+            setMessages((p) => [...p, { role: 'system', id: `sys-${Date.now()}`, timestamp: Date.now(), content: msg }]);
+            return;
+        }
+        // /upload <path>
+        if (val.startsWith('/upload ')) {
+            const path = val.slice(8).trim();
+            if (path) {
+                const resolved = checkImagePath(path);
+                if (resolved) {
+                    attachFile(resolved);
+                    return;
+                }
+                // Try relative to cwd
+                const cwd = cray.toolContext?.cwd ?? process.cwd();
+                const absPath = join(cwd, path);
+                const resolvedAbs = checkImagePath(absPath);
+                if (resolvedAbs) {
+                    attachFile(resolvedAbs);
+                    return;
+                }
+                setMessages((p) => [...p, { role: 'system', id: `sys-${Date.now()}`, timestamp: Date.now(), content: `File not found or not an image: ${path}` }]);
+            }
+            return;
+        }
+        // Slash commands
+        if (val.startsWith('/')) {
+            if (val === '/exit' || val === '/quit' || val === '/q') {
+                handleForceExit();
+                return;
+            }
+            cray.executeCommand(val).then((r) => {
+                if (r.message)
+                    setMessages((p) => [...p, { role: 'system', id: `sys-${Date.now()}`, timestamp: Date.now(), content: r.message }]);
+            });
+            return;
+        }
+        // Normal message (with or without attachments)
+        sendMessage(val);
+    }, [cray, sendMessage, push, submitSideQuestion, dismissSideQuestion, sideQResponse, sideQError, exit, attachFile, handleForceExit]);
+    // Auto-send initial prompt
+    useEffect(() => {
+        if (initialPrompt && !loading && messages.length === 0) {
+            const t = setTimeout(() => sendMessage(initialPrompt), 100);
+            return () => clearTimeout(t);
+        }
+    }, [initialPrompt]);
+    // ─── Render ──────────────────────────────────────────────────────
+    // ─── Trust guard: render ONLY the dialog until confirmed ──────
+    if (!trustConfirmed) {
+        if (trustChecking) {
+            return (_jsxs(Box, { flexDirection: "column", padding: 1, children: [_jsx(Text, { color: "#6C5CE7", children: WELCOME_MESSAGE }), _jsx(Box, { marginTop: 1, children: _jsx(Text, { dimColor: true, children: "  Initializing..." }) })] }));
+        }
+        return (_jsx(TrustDialog, { cwd: cwd, onAccept: () => { trustDirectory(cwd); setTrustConfirmed(true); }, onReject: () => { cray.shutdown().then(() => exit()); } }));
+    }
+    return (_jsxs(Box, { flexDirection: "column", padding: 1, children: [_jsx(Static, { items: ['cray-logo-header', ...messages.map(m => m.id)], children: (key) => {
+                    if (key === 'cray-logo-header') {
+                        return (_jsxs(Box, { flexDirection: "column", marginBottom: 1, children: [_jsx(Text, { color: "#6C5CE7", children: WELCOME_MESSAGE }), _jsx(Text, { dimColor: true, children: '─'.repeat(80) })] }, "cray-logo-header"));
+                    }
+                    const msg = messages.find(m => m.id === key);
+                    if (!msg)
+                        return null;
+                    return (_jsxs(Box, { flexDirection: "column", marginBottom: 1, children: [msg.role === 'user' && (_jsxs(Box, { flexDirection: "column", children: [_jsx(Text, { bold: true, color: "#A29BFE", children: typeof msg.content === 'string'
+                                            ? msg.content
+                                            : msg.content.filter((c) => c.type === 'text').map((c) => c.text).join('') }), Array.isArray(msg.content) && msg.content.filter(c => c.type === 'image').length > 0 && (_jsx(Box, { marginTop: 1, children: _jsxs(Text, { color: "#00B894", children: ["\uD83D\uDCF7 ", msg.content.filter(c => c.type === 'image').length, " image(s) attached"] }) }))] })), msg.role === 'assistant' &&
+                                renderAssistantContent(msg.content, false), msg.role === 'system' && (_jsx(Box, { children: _jsx(Text, { dimColor: true, children: typeof msg.content === 'string' ? msg.content : '[system]' }) }))] }, key));
+                } }), askState && (_jsx(PermissionPrompt, { toolName: askState.toolName, message: askState.message })), error && _jsx(Box, { marginY: 1, children: _jsxs(Text, { color: "#E17055", bold: true, children: ["Error: ", error] }) }), (sideQResponse || sideQError) && (_jsxs(Box, { flexDirection: "column", marginBottom: 1, borderStyle: "single", borderColor: "#FDCB6E", paddingLeft: 1, paddingRight: 1, children: [_jsxs(Box, { children: [_jsx(Text, { bold: true, color: "#FDCB6E", children: "/btw " }), _jsx(Text, { dimColor: true, children: sideQQuestion })] }), sideQError ? (_jsx(Box, { children: _jsxs(Text, { color: "#E17055", children: ["Error: ", sideQError] }) })) : (_jsx(Box, { children: _jsx(Text, { color: "#00B894", children: sideQResponse }) })), _jsx(Box, { children: _jsx(Text, { dimColor: true, children: "Esc to dismiss" }) })] })), sideQActive && (_jsx(Box, { marginBottom: 1, children: _jsxs(Text, { color: "#FDCB6E", children: ["  /btw", sideQQuestion ? ` ${sideQQuestion}` : '', " \u2014 answering..."] }) })), showPluginManager && (_jsx(Box, { flexDirection: "column", marginBottom: 1, children: _jsx(PluginManager, { onDone: () => setShowPluginManager(false) }) })), _jsx(Box, { height: 1, children: _jsx(Text, { color: "#6C5CE7", children: spinnerLabel || ' ' }) }), _jsx(InputArea, { loadingRef: loadingRef, askStateRef: askStateRef, setAskState: (v) => setAskState(v), onEnter: handleEnter, onEscape: handleCancel, onCancel: handleCancel, onToggleTools: () => setToolsExpanded(p => !p), onSideQuestion: (val) => { push(val); submitSideQuestion(extractBtwQuestion(val) || ''); }, onForceExit: handleForceExit, history: history, histIdx: histIdx, draftBeforeNav: draftBeforeNav, setHistIdx: setHistIdx, setDraftBeforeNav: setDraftBeforeNav, attachments: attachments, onAttach: attachFile, onRemoveAttachment: removeAttachment })] }));
+};
+// ─── Assistant content renderer (Claude Code-style concise output) ─────
+/** Tools worth showing in output — the rest are internal housekeeping */
+const VISIBLE_TOOLS = new Set([
+    'read', 'view', 'cat',
+    'write', 'create',
+    'edit', 'modify', 'replace',
+    'bash', 'shell', 'exec',
+    'glob', 'ls', 'find',
+    'grep', 'search', 'rg',
+    'web_fetch', 'web_search',
+    'notebook_read', 'nb_read', 'read_notebook',
+    'notebook_edit', 'nb_edit', 'edit_notebook',
+]);
+/** Collapsible tool section — auto-folded for historical messages */
+const CollapsibleTools = ({ children, count, expanded }) => {
+    const arrow = expanded ? 'v' : '>';
+    return (_jsxs(Box, { flexDirection: "column", children: [_jsx(Box, { children: _jsxs(Text, { color: "#636E72", children: [arrow, " Used ", count, " tool", count !== 1 ? 's' : '', " ", expanded ? '' : '(press e to expand)'] }) }), expanded && _jsx(Box, { flexDirection: "column", marginLeft: 1, children: children })] }));
+};
+function renderAssistantContent(content, toolsExpanded = false) {
+    const blocks = Array.isArray(content) ? content : [];
+    const nodes = [];
+    const toolNodes = [];
+    // Pair tool_use with following tool_result, collect standalone blocks
+    let i = 0;
+    while (i < blocks.length) {
+        const b = blocks[i];
+        if (b.type === 'thinking') {
+            nodes.push(_jsx(ThinkingBlock, { lastLine: b.thinking ?? '', firstLine: (b.thinking ?? '').split('\n').find((l) => l.trim())?.trim() ?? '', elapsed: 0, started: true, finished: true, completeElapsed: 0 }, `t-${i}`));
+            i++;
+            continue;
+        }
+        if (b.type === 'text') {
+            nodes.push(_jsx(Box, { marginTop: nodes.length === 0 ? 0 : 1, children: _jsx(HtmlRenderer, { text: b.text }) }, `x-${i}`));
+            i++;
+            continue;
+        }
+        if (b.type === 'tool_use') {
+            const next = blocks[i + 1];
+            const hasResult = next?.type === 'tool_result';
+            const isError = next?.is_error;
+            // Only show visible tools
+            if (VISIBLE_TOOLS.has(b.name) || isError) {
+                const label = toolOneLiner(b.name, b.input, hasResult ? String(next.content ?? '') : undefined, next?.is_error);
+                const isFileOp = ['read', 'write', 'edit', 'view', 'cat', 'create', 'modify', 'replace'].includes(b.name);
+                toolNodes.push(isFileOp
+                    ? _jsx(Box, { borderStyle: "round", borderColor: "#636E72", paddingLeft: 1, paddingRight: 1, marginBottom: 1, children: _jsx(Text, { color: "#00B894", children: label }) }, `tu-${i}`)
+                    : _jsx(Box, { children: _jsxs(Text, { color: "#00B894", children: ["  ", label] }) }, `tu-${i}`));
+            }
+            i += hasResult ? 2 : 1; // skip the tool_result we consumed
+            continue;
+        }
+        // Standalone tool_result (shouldn't normally happen)
+        if (b.type === 'tool_result') {
+            i++;
+            continue;
+        }
+        i++;
+    }
+    // Insert collapsed tool section after the first text block (or at end)
+    if (toolNodes.length > 0) {
+        const toolSection = _jsx(CollapsibleTools, { count: toolNodes.length, expanded: toolsExpanded, children: toolNodes }, "tools");
+        // Find position after the first text node, or append at the end
+        const textIdx = nodes.findIndex(n => React.isValidElement(n) && n.key?.startsWith('x-'));
+        if (textIdx >= 0) {
+            nodes.splice(textIdx + 1, 0, toolSection);
+        }
+        else {
+            nodes.push(toolSection);
+        }
+    }
+    return nodes;
+}
+function toolOneLiner(name, input, result, isError) {
+    switch (name) {
+        case 'read':
+        case 'view':
+        case 'cat': {
+            const fp = String(input.file_path ?? '');
+            const fn = fp.split(/[/\\]/).pop() || fp;
+            const lines = result ? result.split('\n').length : 0;
+            return `Read ${fn}${lines ? ` (${lines} lines)` : ''}`;
+        }
+        case 'write':
+        case 'create': {
+            const fp = String(input.file_path ?? '');
+            const fn = fp.split(/[/\\]/).pop() || fp;
+            const status = isError ? ` ❌ ${(result ?? '').slice(0, 40)}` : '';
+            return `Write ${fn}${status}`;
+        }
+        case 'edit':
+        case 'modify':
+        case 'replace': {
+            const fp = String(input.file_path ?? '');
+            const fn = fp.split(/[/\\]/).pop() || fp;
+            const old = String(input.old_string ?? '').replace(/\n/g, '↵').slice(0, 60);
+            return `Edit ${fn} — "${old}"`;
+        }
+        case 'bash':
+        case 'shell':
+        case 'exec': {
+            const cmd = String(input.command ?? '').replace(/\n/g, '; ').slice(0, 80);
+            const status = isError ? ' (failed)' : '';
+            return `$ ${cmd}${status}`;
+        }
+        case 'glob':
+        case 'ls':
+        case 'find': {
+            const p = String(input.pattern ?? '');
+            const count = result ? result.split('\n').filter(Boolean).length : 0;
+            return `Glob ${p}${count ? ` → ${count} files` : ''}`;
+        }
+        case 'grep':
+        case 'search':
+        case 'rg': {
+            const p = String(input.pattern ?? '');
+            const count = result ? result.split('\n').filter(Boolean).length : 0;
+            return `Grep "${p.slice(0, 60)}"${count ? ` → ${count} matches` : ''}`;
+        }
+        case 'web_fetch':
+        case 'fetch': {
+            const u = String(input.url ?? '');
+            return `Fetch ${u.slice(0, 60)}`;
+        }
+        case 'web_search':
+        case 'search_web': {
+            const q = String(input.query ?? '');
+            return `Search "${q.slice(0, 50)}"`;
+        }
+        case 'notebook_read':
+        case 'nb_read':
+        case 'read_notebook': {
+            const fp = String(input.file_path ?? '');
+            const fn = fp.split(/[/\\]/).pop() || fp;
+            const pages = input.pages ? ` cells ${input.pages}` : '';
+            return `Notebook ${fn}${pages}`;
+        }
+        case 'notebook_edit':
+        case 'nb_edit':
+        case 'edit_notebook': {
+            const fp = String(input.notebook_path ?? '');
+            const fn = fp.split(/[/\\]/).pop() || fp;
+            const mode = input.edit_mode === 'delete' ? 'Delete cell' : input.edit_mode === 'insert' ? 'Insert cell' : 'Edit cell';
+            return `${mode} in ${fn}`;
+        }
+        default:
+            return `${name}`;
+    }
+}
+// ─── Extract image path from clipboard paste data ────────────────────
+function extractPastedImage(input) {
+    // data:image/png;base64,... → save to temp dir, return path
+    const dataUriMatch = input.match(/^data:(image\/\w+);base64,(.+)$/);
+    if (dataUriMatch) {
+        try {
+            const ext = dataUriMatch[1].split('/')[1] || 'png';
+            const tmpDir = join(homedir(), '.cray', 'pasted');
+            mkdirSync(tmpDir, { recursive: true });
+            const filename = `paste-${Date.now()}.${ext}`;
+            const filepath = join(tmpDir, filename);
+            const buffer = Buffer.from(dataUriMatch[2], 'base64');
+            writeFileSync(filepath, buffer);
+            return filepath;
+        }
+        catch {
+            return null;
+        }
+    }
+    return null;
+}
+export default ReplScreen;
+export function mountReplScreen(cray, initialPrompt) {
+    const { unmount } = render(React.createElement(ReplScreen, { cray, initialPrompt }), { exitOnCtrlC: false });
+    return { unmount };
+}
+//# sourceMappingURL=ReplScreen.js.map

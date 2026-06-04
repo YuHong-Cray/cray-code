@@ -1,0 +1,83 @@
+/**
+ * Interactive Permission Prompt for Cray Code.
+ *
+ * When a tool requests permission (behavior: 'ask'), this module
+ * renders a Y/N prompt inline in the terminal and waits for the user.
+ *
+ * Rules:
+ *   Y / Yes / y / yes → allow
+ *   N / No / n / no   → deny
+ *   Enter              → deny (default safe)
+ *   A / a              → allow ALL subsequent asks this session
+ *
+ * Mode 'bypass' skips all prompts.
+ * Mode 'acceptEdits' skips write/edit, prompts for bash.
+ * Mode 'default' prompts for all destructive operations.
+ */
+import readline from 'readline';
+/**
+ * Returns 'allow' | 'deny' | 'allowAll'.
+ * Call this from the tool execution layer before running a tool.
+ */
+export async function askPermission(opts) {
+    if (opts.mode === 'bypass')
+        return 'allow';
+    if (opts.allowAllActive)
+        return 'allow';
+    // Write/Edit operations in acceptEdits mode are auto-allowed
+    const isFileOp = opts.message.toLowerCase().includes('write') ||
+        opts.message.toLowerCase().includes('edit') ||
+        opts.message.toLowerCase().includes('create') ||
+        opts.message.toLowerCase().includes('overwrite');
+    if (opts.mode === 'acceptEdits' && isFileOp)
+        return 'allow';
+    // Build the prompt
+    const text = `\n  ⚡ ${opts.message}\n  [Y] yes  [N] no (default)  [A] allow all  → `;
+    process.stderr.write(text);
+    const answer = await readLine(opts.signal);
+    process.stderr.write('\n');
+    const trimmed = answer.trim().toLowerCase();
+    if (trimmed === 'y' || trimmed === 'yes')
+        return 'allow';
+    if (trimmed === 'a' || trimmed === 'allow' || trimmed === 'allow all')
+        return 'allowAll';
+    // Default: deny
+    return 'deny';
+}
+/** Resolve a permission prompt synchronously (used in non-interactive mode). */
+export function askPermissionSync(opts) {
+    if (opts.mode === 'bypass')
+        return 'allow';
+    if (opts.allowAllActive)
+        return 'allow';
+    return 'deny'; // non-interactive → safe default
+}
+// ─── Read a single line from stdin ─────────────────────────────────
+function readLine(signal) {
+    return new Promise((resolve) => {
+        const rl = readline.createInterface({ input: process.stdin, output: process.stderr });
+        let resolved = false;
+        const onSig = () => {
+            if (!resolved) {
+                resolved = true;
+                rl.close();
+                resolve('n');
+            }
+        };
+        signal?.addEventListener('abort', onSig, { once: true });
+        rl.question('', (answer) => {
+            if (!resolved) {
+                resolved = true;
+                signal?.removeEventListener('abort', onSig);
+                rl.close();
+                resolve(answer);
+            }
+        });
+    });
+}
+// ─── Permission Mode Helpers ──────────────────────────────────────
+export const PERMISSION_MODES = ['default', 'acceptEdits', 'bypass', 'plan'];
+export function isMode(value) {
+    return PERMISSION_MODES.includes(value);
+}
+//# sourceMappingURL=permissionPrompt.js.map
