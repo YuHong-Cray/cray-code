@@ -1,4 +1,15 @@
 import { jsxs as _jsxs, jsx as _jsx, Fragment as _Fragment } from "react/jsx-runtime";
+/** Custom hook: track terminal width reactively (follows resize) */
+function useTerminalWidth() {
+    const { stdout } = useStdout();
+    const [width, setWidth] = useState(stdout?.columns || 80);
+    useEffect(() => {
+        const handler = () => setWidth(stdout?.columns || 80);
+        stdout?.on('resize', handler);
+        return () => { stdout?.off('resize', handler); };
+    }, [stdout]);
+    return width;
+}
 /**
  * ReplScreen — React/Ink REPL for Cray Code.
  *
@@ -9,21 +20,27 @@ import { jsxs as _jsxs, jsx as _jsx, Fragment as _Fragment } from "react/jsx-run
  *   - Clipboard paste support (text + image paths)
  *   - Escape to cancel, Ctrl+C to cancel or exit
  */
-import React, { useState, useEffect, useRef, useCallback } from 'react';
-import { render, Text, Box, useInput, useApp, Static } from 'ink';
-import { existsSync, readFileSync, mkdirSync, writeFileSync, statSync } from 'fs';
-import { join, basename } from 'path';
+import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
+import { render, Text, Box, useInput, useApp, Static, useStdout } from 'ink';
+import { existsSync, readFileSync, mkdirSync, writeFileSync, statSync, realpathSync } from 'fs';
+import { join, basename, resolve, sep } from 'path';
 import { homedir } from 'os';
 import { ThinkingBlock } from '../components/ThinkingBlock.js';
+import { ToolCallBlock, tickSpinner } from '../components/ToolCallBlock.js';
+import { Markdown } from '../components/Markdown.js';
+import { DiffBlock } from '../components/DiffBlock.js';
+import { TaskSummary } from '../components/TaskSummary.js';
 import { PermissionPrompt } from '../components/PermissionPrompt.js';
 import { WELCOME_MESSAGE } from '../branding/logo.js';
+import { BLACK_CIRCLE } from '../constants/figures.js';
+import { CRAY_THEME } from '../branding/theme.js';
 import { getAllCommands } from '../commands/registry.js';
 import { isBtwInput, extractBtwQuestion, runSideQuestion } from '../utils/sideQuestion.js';
 import { queryStream, setPermissionResolver } from '../queryStream.js';
 import { PluginManager } from '../components/PluginManager.js';
 import { TrustDialog, isDirectoryTrusted, trustDirectory } from '../components/TrustDialog.js';
 import { recordMessages, getCurrentSessionId, flushSessionStorageSync, saveLastSessionSync } from '../services/sessionStorage.js';
-import HtmlRenderer from '../components/HtmlRenderer.js';
+import { generateDiff, writeDiff } from '../utils/diff.js';
 const IMAGE_EXT_MAP = {
     png: 'image/png',
     jpg: 'image/jpeg',
@@ -39,17 +56,24 @@ function detectMediaType(filePath) {
 }
 /** Check if a file path points to an existing image file */
 function checkImagePath(text) {
-    const path = text.trim().replace(/^["']|["']$/g, '');
-    if (!path)
+    let filePath = text.trim().replace(/^["']|["']$/g, '');
+    if (!filePath)
         return null;
-    const ext = path.split('.').pop()?.toLowerCase();
+    const ext = filePath.split('.').pop()?.toLowerCase();
     if (!ext || !IMAGE_EXT_MAP[ext])
         return null;
     try {
-        if (existsSync(path) && statSync(path).isFile())
-            return path;
+        // Resolve and validate against CWD to prevent path traversal
+        const resolved = resolve(filePath);
+        const cwd = resolve(process.cwd());
+        const real = realpathSync(resolved);
+        const realCwd = realpathSync(cwd);
+        if (!real.startsWith(realCwd + sep) && real !== realCwd)
+            return null;
+        if (existsSync(real) && statSync(real).isFile())
+            return filePath;
     }
-    catch { /* not found */ }
+    catch { /* not found or symlink dead */ }
     return null;
 }
 /** Read an image file and return base64 data */
@@ -60,8 +84,9 @@ function readImageAsBase64(filePath) {
         mediaType: detectMediaType(filePath),
     };
 }
-const InputArea = ({ loadingRef, askStateRef, onEnter, onEscape, onCancel, onSideQuestion, setAskState, onToggleTools, onForceExit, attachments, onAttach, onRemoveAttachment, history, histIdx, draftBeforeNav, setHistIdx, setDraftBeforeNav }) => {
+const InputArea = ({ loadingRef, askStateRef, onEnter, onEscape, onCancel, onSideQuestion, setAskState, onToggleTools, onToggleThinking, onForceExit, attachments, onAttach, onRemoveAttachment, history, histIdx, draftBeforeNav, setHistIdx, setDraftBeforeNav }) => {
     const cmds = useRef(getAllCommands());
+    const inputWidth = useTerminalWidth() - 2; // Account for root padding
     // ─── Mutable ref for input state — ALWAYS reads latest, no stale closure ──
     const stateRef = useRef({ val: '', cursor: 0 });
     const [, forceRender] = useState(0);
@@ -182,14 +207,21 @@ const InputArea = ({ loadingRef, askStateRef, onEnter, onEscape, onCancel, onSid
             setSelIdx(prev => (prev + 1) % suggestions.length);
             return;
         }
-        // During loading: only /btw is accepted
+        // During loading: slash commands and /btw are dispatched immediately
         if (loading) {
             if (key.return) {
-                if (s.val.trim() && isBtwInput(s.val.trim())) {
-                    onSideQuestion(s.val.trim());
+                if (s.val.trim() && s.val.trim().startsWith('/')) {
+                    // All slash commands work during loading — dispatch to onEnter
+                    const cmd = s.val.trim();
                     s.val = '';
                     s.cursor = 0;
                     forceRender(n => n + 1);
+                    if (isBtwInput(cmd)) {
+                        onSideQuestion(cmd);
+                        return;
+                    }
+                    onEnter(cmd);
+                    return;
                 }
                 return;
             }
@@ -306,6 +338,11 @@ const InputArea = ({ loadingRef, askStateRef, onEnter, onEscape, onCancel, onSid
             onToggleTools();
             return;
         }
+        // Toggle thinking blocks
+        if (input === 'o' && !loading && s.val === '') {
+            onToggleThinking();
+            return;
+        }
         // Normal text input — insert at cursor position (into ref, always latest)
         if (input && !key.ctrl && !key.meta) {
             // If navigating history, typing resets to fresh input state
@@ -337,7 +374,7 @@ const InputArea = ({ loadingRef, askStateRef, onEnter, onEscape, onCancel, onSid
                         const hint = cmd?.argumentHint ? ` ${cmd.argumentHint}` : '';
                         const desc = cmd?.description ?? '';
                         return (_jsxs(Box, { children: [_jsxs(Text, { color: i === selIdx ? '#00B894' : '#A29BFE', bold: true, children: [i === selIdx ? '> ' : '  ', "/", name, hint] }), _jsxs(Text, { dimColor: true, children: ["  \u2014 ", desc] })] }, name));
-                    })] })), attachments.length > 0 && (_jsxs(Box, { flexDirection: "column", marginBottom: 1, borderStyle: "round", borderColor: "#FDCB6E", paddingLeft: 1, paddingRight: 1, children: [_jsx(Box, { marginBottom: 1, children: _jsxs(Text, { bold: true, color: "#FDCB6E", children: ["Attachments (", attachments.length, ")"] }) }), attachments.map((att, i) => (_jsxs(Box, { children: [_jsxs(Text, { color: "#00B894", children: ["  \uD83D\uDCCE ", att.displayName] }), _jsxs(Text, { dimColor: true, children: ["  (", (att.size / 1024).toFixed(1), "KB)"] }), _jsx(Text, { color: "#E17055", bold: true, children: "  [x]" }), _jsx(Text, { dimColor: true, children: "  remove" })] }, i)))] })), _jsx(Box, { children: _jsx(Text, { dimColor: true, children: '─'.repeat(80) }) }), _jsxs(Box, { children: [_jsx(Text, { color: "#6C5CE7", bold: true, children: "Cray> " }), val.length === 0 && attachments.length === 0 ? (_jsx(Text, { color: "#636E72", dimColor: true, children: "Type a message\u2026 (Ctrl+E to exit)" })) : (_jsxs(_Fragment, { children: [_jsx(Text, { children: val.slice(0, cursor) }), _jsx(Text, { inverse: true, children: val[cursor] || ' ' }), _jsx(Text, { children: val.slice(cursor + 1) })] }))] }), _jsx(Box, { children: _jsx(Text, { dimColor: true, children: '─'.repeat(80) }) })] }));
+                    })] })), attachments.length > 0 && (_jsxs(Box, { flexDirection: "column", marginBottom: 1, borderStyle: "round", borderColor: "#FDCB6E", paddingLeft: 1, paddingRight: 1, children: [_jsx(Box, { marginBottom: 1, children: _jsxs(Text, { bold: true, color: "#FDCB6E", children: ["Attachments (", attachments.length, ")"] }) }), attachments.map((att, i) => (_jsxs(Box, { children: [_jsxs(Text, { color: "#00B894", children: ["  \uD83D\uDCCE ", att.displayName] }), _jsxs(Text, { dimColor: true, children: ["  (", (att.size / 1024).toFixed(1), "KB)"] }), _jsx(Text, { color: "#E17055", bold: true, children: "  [x]" }), _jsx(Text, { dimColor: true, children: "  remove" })] }, i)))] })), _jsx(Box, { children: _jsx(Text, { dimColor: true, children: "─".repeat(Math.max(4, inputWidth)) }) }), _jsxs(Box, { children: [_jsx(Text, { color: "#6C5CE7", bold: true, children: "Cray> " }), val.length === 0 && attachments.length === 0 ? (_jsx(Text, { color: "#636E72", dimColor: true, children: "Type a message\u2026 (Ctrl+E to exit)" })) : (_jsxs(_Fragment, { children: [_jsx(Text, { children: val.slice(0, cursor) }), _jsx(Text, { inverse: true, children: val[cursor] || ' ' }), _jsx(Text, { children: val.slice(cursor + 1) })] }))] }), _jsx(Box, { children: _jsx(Text, { dimColor: true, children: "─".repeat(Math.max(4, inputWidth)) }) })] }));
 };
 /** Persistent history across sessions — saved to ~/.cray/history.json */
 function useHistory() {
@@ -416,7 +453,19 @@ const ReplScreen = ({ cray, initialPrompt }) => {
     // Live streaming state — minimal, no per-token updates to avoid flickering
     const [thinking, setThinking] = useState(false);
     const [toolCount, setToolCount] = useState(0);
-    // ─── Spinner animation — Ink-native, never null, text-only changes ──
+    // ─── Execution time tracking ────────────────────────────────────
+    const executionStartRef = useRef(0);
+    // ─── Thinking summary (first sentence extracted, shown before thinking block) ──
+    const [thinkingSummary, setThinkingSummary] = useState(null);
+    // ─── Diff cache (ref-based to avoid stale closures) ──
+    // toolId → tool input (captured at tool_start, read at tool_end)
+    const toolInputsRef = useRef(new Map());
+    // toolId → DiffResult (generated at tool_end, used at done)
+    const diffCacheRef = useRef(new Map());
+    // filePath → toolId mapping (so done handler can match diffs to files)
+    const fileToolIdRef = useRef(new Map());
+    const [diffBlocks, setDiffBlocks] = useState([]);
+    // ─── Spinner animation — typewriter-style status + braille spinner ──
     const SPINNER_FRAMES = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
     const [spinnerTick, setSpinnerTick] = useState(0);
     const idleRef = useRef(true);
@@ -428,22 +477,31 @@ const ReplScreen = ({ cray, initialPrompt }) => {
             return;
         }
         idleRef.current = false;
-        const iv = setInterval(() => setSpinnerTick(t => t + 1), 100);
+        const iv = setInterval(() => { setSpinnerTick(t => t + 1); tickSpinner(); }, 100);
         return () => clearInterval(iv);
     }, [loading, verifying, cancelling]);
-    const spinnerLabel = idleRef.current ? '' : (() => {
-        const frame = SPINNER_FRAMES[spinnerTick % SPINNER_FRAMES.length];
+    // Build the full status text
+    const fullStatusText = useMemo(() => {
         if (cancelling)
-            return `${frame} Cancelling...`;
+            return 'Cancelling…';
         if (verifying)
-            return `${frame} Verifying...`;
-        const tools = toolCount > 0 ? ` (${toolCount} tools)` : '';
-        return `${frame} Processing...${tools}`;
-    })();
+            return 'Verifying…';
+        if (!loading)
+            return '';
+        const tools = toolCount > 0 ? `${toolCount} tools` : '';
+        return tools ? `Processing… (${tools})` : 'Processing…';
+    }, [loading, verifying, cancelling, toolCount]);
+    // Typewriter effect: reveal one more character every 100ms tick, loop back to 0
+    const typewriterIdx = idleRef.current || !fullStatusText ? -1 : (spinnerTick % (fullStatusText.length + 10));
+    const visibleText = typewriterIdx < 0 ? '' : fullStatusText.slice(0, typewriterIdx + 1);
+    const spinner = idleRef.current ? ' ' : SPINNER_FRAMES[spinnerTick % SPINNER_FRAMES.length];
     // ─── Trust dialog at startup ────────────────────────────────────
     const cwd = cray.toolContext?.cwd ?? process.cwd();
     const [trustConfirmed, setTrustConfirmed] = useState(false);
     const [trustChecking, setTrustChecking] = useState(true);
+    // ─── Responsive width — follow terminal resize ─────────────────
+    const termWidth = useTerminalWidth();
+    const contentWidth = termWidth - 2; // Account for root padding
     useEffect(() => {
         // Check after mount so cwd is definitely available
         if (isDirectoryTrusted(cwd)) {
@@ -461,15 +519,28 @@ const ReplScreen = ({ cray, initialPrompt }) => {
     const sideQAbortRef = useRef(null);
     // Historical tool sections: collapsed by default, toggle with 'e'
     const [toolsExpanded, setToolsExpanded] = useState(false);
+    // Thinking blocks: collapsed by default, toggle with 'o'
+    const [thinkingExpanded, setThinkingExpanded] = useState(false);
+    // Diff blocks in summary: collapsed by default, toggle with 'o'
+    const [diffsExpanded, setDiffsExpanded] = useState(false);
+    const [toolProgresses, setToolProgresses] = useState(new Map());
+    const [taskSummary, setTaskSummary] = useState(null);
     const abortRef = useRef(null);
     const messagesRef = useRef([]);
     messagesRef.current = messages;
     const streamTextsRef = useRef({});
+    const touchedFilesRef = useRef(new Map());
+    const thinkingStartRef = useRef(0); // Track when thinking started (ms)
+    const thinkingElapsedRef = useRef(0); // Total elapsed (ms) from thinking_done
     const { exit } = useApp();
     const handleCancel = useCallback(() => {
         if (!loadingRef.current || cancelling)
             return;
         setCancelling(true);
+        // Resolve any pending permission prompt with 'deny' so the query loop unblocks
+        askStateRef.current?.resolve('deny');
+        setAskState(null);
+        setToolProgresses(new Map());
         abortRef.current?.abort();
     }, [cancelling]);
     const handleForceExit = useCallback(() => {
@@ -537,12 +608,20 @@ const ReplScreen = ({ cray, initialPrompt }) => {
             push(userInput);
         setShowWelcome(false);
         loadingRef.current = true;
+        executionStartRef.current = Date.now();
         setLoading(true);
         setCancelling(false);
         setVerifying(false);
         setError(null);
         setToolCount(0);
         setThinking(false);
+        setThinkingSummary(null);
+        setToolProgresses(new Map());
+        setTaskSummary(null);
+        setDiffBlocks([]);
+        toolInputsRef.current = new Map();
+        diffCacheRef.current = new Map();
+        fileToolIdRef.current = new Map();
         // Build user message content: text + image blocks
         const currentAtts = [...attachments];
         setAttachments([]); // clear after capturing
@@ -593,8 +672,35 @@ const ReplScreen = ({ cray, initialPrompt }) => {
             });
         });
         // Streaming callbacks — show progress in real-time
+        let thinkingStarted = false;
+        let thinkingAccum = '';
+        thinkingStartRef.current = 0;
+        thinkingElapsedRef.current = 0;
         const cbs = {
-            onThinking(_text, _turn) { setThinking(true); },
+            onThinking(text, _turn) {
+                setThinking(true);
+                if (!thinkingStartRef.current)
+                    thinkingStartRef.current = Date.now();
+                thinkingAccum += text;
+                if (!thinkingStarted && thinkingAccum.trim()) {
+                    thinkingStarted = true;
+                    const thinkingId = `thinking-${_turn}`;
+                    setMessages((prevMsgs) => {
+                        if (prevMsgs.some((m) => m.id === thinkingId))
+                            return prevMsgs;
+                        return [...prevMsgs, {
+                                role: 'assistant',
+                                id: thinkingId,
+                                timestamp: Date.now(),
+                                model: '',
+                                stopReason: 'end_turn',
+                                usage: { inputTokens: 0, outputTokens: 0 },
+                                content: [{ type: 'thinking', thinking: thinkingAccum.trim(), signature: '' }],
+                                _thinkingStart: thinkingStartRef.current,
+                            }];
+                    });
+                }
+            },
             onText(text, _turn) {
                 // Accumulate streaming text, add as assistant message every ~200 chars
                 const accKey = `stream-text-${_turn}`;
@@ -656,35 +762,100 @@ const ReplScreen = ({ cray, initialPrompt }) => {
         switch (event.type) {
             case 'tool_start': {
                 setToolCount((prev) => prev + 1);
-                // Show tool execution start
-                const name = getToolDisplayName(event.toolName, event.input) || event.toolName;
-                const id = `tool-${event.toolId}-start`;
-                setMessages((prev) => {
-                    if (prev.some((m) => m.id === id))
-                        return prev;
-                    return [...prev, {
-                            role: 'system',
-                            id,
-                            timestamp: Date.now(),
-                            content: `  ${name}`,
-                        }];
+                const label = getToolDisplayName(event.toolName, event.input);
+                setToolProgresses((prev) => {
+                    const next = new Map(prev);
+                    next.set(event.toolId, { name: event.toolName, input: event.input, label, status: 'running' });
+                    return next;
                 });
+                // ── Store tool input in ref (fresh data, no stale closure) ──
+                toolInputsRef.current.set(event.toolId, { ...event.input });
+                // Track files touched by write/edit tools for the summary
+                const fileChangingTools = ['write', 'edit', 'create', 'modify', 'replace'];
+                if (fileChangingTools.includes(event.toolName)) {
+                    const fp = event.input?.file_path || event.input?.notebook_path;
+                    if (fp && typeof fp === 'string') {
+                        const cwd = cray.toolContext?.cwd ?? '';
+                        const short = fp.startsWith(cwd) ? fp.slice(cwd.length + 1) : fp;
+                        const fn = short.split(/[/\\]/).pop() || short;
+                        let detail = '';
+                        if (event.toolName === 'edit') {
+                            const old = String(event.input?.old_string ?? '').slice(0, 40);
+                            const nw = String(event.input?.new_string ?? '').slice(0, 40);
+                            detail = `Edit "${old}" → "${nw}"`;
+                        }
+                        else if (event.toolName === 'write' || event.toolName === 'create') {
+                            const lines = String(event.input?.content ?? '').split('\n').length;
+                            detail = `Write ${lines} lines`;
+                        }
+                        // Store file info with the toolId so we can match diffs later
+                        touchedFilesRef.current.set(fp, { file: short, tool: event.toolName, detail });
+                        fileToolIdRef.current.set(fp, event.toolId);
+                    }
+                }
                 break;
             }
             case 'tool_end': {
-                // Show tool result with completion status
-                const status = event.isError ? ' ❌' : ' ✅';
-                const id = `tool-${event.toolId}-end`;
-                setMessages((prev) => {
-                    if (prev.some((m) => m.id === id))
-                        return prev;
-                    return [...prev, {
-                            role: 'system',
-                            id,
-                            timestamp: Date.now(),
-                            content: `  ${event.toolName}${status}`,
-                        }];
+                // ── Generate diff from ref data (avoids stale closure on toolProgresses) ──
+                let diffResult;
+                const isEditTool = ['edit', 'modify', 'replace'].includes(event.toolName);
+                const isWriteTool = ['write', 'create'].includes(event.toolName);
+                let diffFilePath;
+                if (!event.isError && (isEditTool || isWriteTool)) {
+                    // Read input from the ref (always fresh)
+                    const input = toolInputsRef.current.get(event.toolId);
+                    if (input) {
+                        // Get the file path for display
+                        const fp = String(input.file_path ?? '');
+                        const fn = fp.split(/[/\\]/).pop() || fp;
+                        diffFilePath = fn;
+                        if (isEditTool && input.old_string && input.new_string) {
+                            diffResult = generateDiff(String(input.old_string), String(input.new_string));
+                        }
+                        else if (isWriteTool && input.content) {
+                            diffResult = writeDiff(String(input.content));
+                        }
+                        if (diffResult) {
+                            diffCacheRef.current.set(event.toolId, diffResult);
+                            // ── Push to persistent diffBlocks (NOT cleared on done) ──
+                            const op = isWriteTool ? 'write' : 'edit';
+                            const entry = { id: `diff-${event.toolId}`, filePath: fn, operation: op, diff: diffResult };
+                            setDiffBlocks((prev) => [...prev, entry]);
+                        }
+                    }
+                }
+                setToolProgresses((prev) => {
+                    const next = new Map(prev);
+                    const tp = next.get(event.toolId);
+                    if (tp) {
+                        next.set(event.toolId, { ...tp, status: event.isError ? 'error' : 'done', diff: diffResult });
+                    }
+                    return next;
                 });
+                break;
+            }
+            case 'thinking_done': {
+                thinkingElapsedRef.current = event.elapsed;
+                // Extract thinking summary: first meaningful line
+                const fullText = event.fullText;
+                let thinkingSummary;
+                if (fullText && fullText.trim()) {
+                    const firstLine = fullText.split('\n')[0]?.trim() || '';
+                    if (firstLine) {
+                        thinkingSummary = firstLine.length > 120 ? firstLine.slice(0, 117) + '...' : firstLine;
+                    }
+                }
+                setMessages((prev) => prev.map((m) => {
+                    if (m.id.startsWith('thinking-') && m.role === 'assistant' && m.content?.[0]?.type === 'thinking') {
+                        return {
+                            ...m,
+                            content: [{ type: 'thinking', thinking: fullText, signature: '' }],
+                            _thinkingElapsed: event.elapsed,
+                            _thinkingSummary: thinkingSummary,
+                        };
+                    }
+                    return m;
+                }));
                 break;
             }
             case 'turn_end':
@@ -696,30 +867,70 @@ const ReplScreen = ({ cray, initialPrompt }) => {
             case 'verification':
                 if (event.phase === 'start') {
                     setVerifying(true);
-                    setMessages((prev) => [...prev, {
-                            role: 'system',
-                            id: `verify-${Date.now()}`,
-                            timestamp: Date.now(),
-                            content: '  🔍 Verifying changes...',
-                        }]);
                 }
                 else {
                     setVerifying(false);
-                    setMessages((prev) => [...prev, {
-                            role: 'system',
-                            id: `verify-done-${Date.now()}`,
-                            timestamp: Date.now(),
-                            content: '  ✅ Verification complete',
-                        }]);
                 }
                 break;
             case 'done': {
+                // ── Build task summary from touched files ──
+                const touched = touchedFilesRef.current;
+                const diffCache = diffCacheRef.current;
+                if (touched.size > 0) {
+                    const files = [];
+                    let totalAdded = 0;
+                    let totalRemoved = 0;
+                    for (const [fp, ft] of touched) {
+                        // Look up the matching diff via toolId
+                        const toolId = fileToolIdRef.current.get(fp);
+                        const fileDiff = toolId ? diffCache.get(toolId) : undefined;
+                        if (fileDiff) {
+                            totalAdded += fileDiff.added;
+                            totalRemoved += fileDiff.removed;
+                        }
+                        files.push({ ...ft, diff: fileDiff });
+                    }
+                    // Compute duration
+                    let durationStr;
+                    const doneEvent = event;
+                    if (doneEvent.elapsedMs != null) {
+                        const totalSec = Math.round(doneEvent.elapsedMs / 1000);
+                        if (totalSec >= 60) {
+                            const m = Math.floor(totalSec / 60);
+                            const s = totalSec % 60;
+                            durationStr = `${m}m ${s}s`;
+                        }
+                        else {
+                            durationStr = `${totalSec}s`;
+                        }
+                    }
+                    else if (executionStartRef.current > 0) {
+                        const totalSec = Math.round((Date.now() - executionStartRef.current) / 1000);
+                        if (totalSec >= 60) {
+                            const m = Math.floor(totalSec / 60);
+                            const s = totalSec % 60;
+                            durationStr = `${m}m ${s}s`;
+                        }
+                        else {
+                            durationStr = `${totalSec}s`;
+                        }
+                    }
+                    setTaskSummary({
+                        files,
+                        description: `${files.length} file${files.length > 1 ? 's' : ''} modified`,
+                        duration: durationStr,
+                        totalTurns: event.totalTurns ?? undefined,
+                    });
+                }
+                touchedFilesRef.current = new Map();
+                // Clear all live tool progress
+                setToolProgresses(new Map());
                 const newMsgs = event.messages;
-                // Only add new assistant + user messages, not system messages
                 const realMsgs = newMsgs.filter((m) => m.role === 'assistant' || m.role === 'user');
                 setMessages((prev) => {
-                    const ids = new Set(prev.map((m) => m.id));
-                    return [...prev, ...realMsgs.filter((m) => !ids.has(m.id))];
+                    const cleaned = prev.filter((m) => !m.id.startsWith('tool-') && !m.id.startsWith('tr-') && !m.id.startsWith('msg-stream-text-') && !m.id.startsWith('thinking-'));
+                    const ids = new Set(cleaned.map((m) => m.id));
+                    return [...cleaned, ...realMsgs.filter((m) => !ids.has(m.id))];
                 });
                 setTurns(event.totalTurns);
                 if (newMsgs.length > 0) {
@@ -743,16 +954,58 @@ const ReplScreen = ({ cray, initialPrompt }) => {
     /** Get human-readable tool call display */
     function getToolDisplayName(name, input) {
         switch (name) {
-            case 'read': return `Read ${input?.file_path?.split(/[/\\\\]/).pop() || 'file'}`;
-            case 'write': return `Write ${input?.file_path?.split(/[/\\\\]/).pop() || 'file'}`;
-            case 'edit': return `Edit ${input?.file_path?.split(/[/\\\\]/).pop() || 'file'}`;
-            case 'bash': return `$ ${(input?.command || '').slice(0, 60)}`;
-            case 'glob': return `Glob ${input?.pattern || ''}`;
-            case 'grep': return `Grep "${(input?.pattern || '').slice(0, 40)}"`;
-            case 'web_search': return `Search: ${(input?.query || '').slice(0, 40)}`;
-            case 'web_fetch': return `Fetch: ${(input?.url || '').slice(0, 40)}`;
-            case 'agent': return `Agent: ${input?.description || ''}`;
-            default: return name;
+            case 'read': {
+                const fp = String(input?.file_path ?? '');
+                return fp.split(/[/\\\\]/).pop() || 'file';
+            }
+            case 'write': {
+                const fp = String(input?.file_path ?? '');
+                return fp.split(/[/\\\\]/).pop() || 'file';
+            }
+            case 'edit': {
+                const fp = String(input?.file_path ?? '');
+                const fn = fp.split(/[/\\\\]/).pop() || 'file';
+                const old = String(input?.old_string ?? '').replace(/\n/g, ' ').slice(0, 30);
+                return old ? `${fn}: "${old}"` : fn;
+            }
+            case 'bash': {
+                let cmd = String(input?.command ?? '').replace(/\n/g, '; ');
+                cmd = cmd.replace(/^powershell\s+-Command\s+"/, '').replace(/"$/, '');
+                cmd = cmd.replace(/^cmd\s+\/c\s+/, '');
+                // Strip cd prefix (auto-injected by the model) for cleaner display
+                cmd = cmd.replace(/^cd\s+"[^"]*"\s*&&\s*/, '');
+                cmd = cmd.replace(/^cd\s+'[^']*'\s*&&\s*/, '');
+                // Hard cap: max 40 chars for display
+                return cmd.slice(0, 40) + (cmd.length > 40 ? '…' : '');
+            }
+            case 'glob': return `${input?.pattern || ''}`;
+            case 'grep': return `"${(input?.pattern || '').slice(0, 40)}"`;
+            case 'web_search': return `"${(input?.query || '').slice(0, 40)}"`;
+            case 'web_fetch': return (input?.url || '').slice(0, 50);
+            case 'agent': return (input?.description || '').slice(0, 50);
+            case 'todo_write':
+            case 'todos': {
+                const count = input?.todos?.length ?? 0;
+                return `${count} items`;
+            }
+            case 'ask_user':
+            case 'ask': {
+                const count = input?.questions?.length ?? 0;
+                return `${count} questions`;
+            }
+            case 'skill': return input?.skill || 'skill';
+            case 'task': return input?.description?.slice(0, 50) || '';
+            case 'notebook_read': {
+                const fp = String(input?.file_path ?? '');
+                return fp.split(/[/\\\\]/).pop() || 'notebook';
+            }
+            case 'notebook_edit': {
+                const fp = String(input?.notebook_path ?? '');
+                const fn = fp.split(/[/\\\\]/).pop() || 'notebook';
+                const mode = input?.edit_mode === 'delete' ? 'del' : input?.edit_mode === 'insert' ? 'add' : 'edit';
+                return `${fn} (${mode})`;
+            }
+            default: return '';
         }
     }
     // ─── Enter handler for InputArea ─────────────────────────────────
@@ -838,164 +1091,89 @@ const ReplScreen = ({ cray, initialPrompt }) => {
     }
     return (_jsxs(Box, { flexDirection: "column", padding: 1, children: [_jsx(Static, { items: ['cray-logo-header', ...messages.map(m => m.id)], children: (key) => {
                     if (key === 'cray-logo-header') {
-                        return (_jsxs(Box, { flexDirection: "column", marginBottom: 1, children: [_jsx(Text, { color: "#6C5CE7", children: WELCOME_MESSAGE }), _jsx(Text, { dimColor: true, children: '─'.repeat(80) })] }, "cray-logo-header"));
+                        return (_jsxs(Box, { flexDirection: "column", marginBottom: 1, children: [_jsx(Text, { color: "#6C5CE7", children: WELCOME_MESSAGE }), _jsx(Box, { children: _jsx(Text, { dimColor: true, children: "─".repeat(Math.max(4, contentWidth)) }) })] }, "cray-logo-header"));
                     }
                     const msg = messages.find(m => m.id === key);
                     if (!msg)
                         return null;
-                    return (_jsxs(Box, { flexDirection: "column", marginBottom: 1, children: [msg.role === 'user' && (_jsxs(Box, { flexDirection: "column", children: [_jsx(Text, { bold: true, color: "#A29BFE", children: typeof msg.content === 'string'
+                    return (_jsxs(Box, { flexDirection: "column", marginBottom: 1, children: [msg.role === 'user' && (_jsxs(Box, { flexDirection: "column", width: 76, children: [_jsx(Text, { bold: true, color: "#A29BFE", wrap: "wrap", children: typeof msg.content === 'string'
                                             ? msg.content
                                             : msg.content.filter((c) => c.type === 'text').map((c) => c.text).join('') }), Array.isArray(msg.content) && msg.content.filter(c => c.type === 'image').length > 0 && (_jsx(Box, { marginTop: 1, children: _jsxs(Text, { color: "#00B894", children: ["\uD83D\uDCF7 ", msg.content.filter(c => c.type === 'image').length, " image(s) attached"] }) }))] })), msg.role === 'assistant' &&
-                                renderAssistantContent(msg.content, false), msg.role === 'system' && (_jsx(Box, { children: _jsx(Text, { dimColor: true, children: typeof msg.content === 'string' ? msg.content : '[system]' }) }))] }, key));
-                } }), askState && (_jsx(PermissionPrompt, { toolName: askState.toolName, message: askState.message })), error && _jsx(Box, { marginY: 1, children: _jsxs(Text, { color: "#E17055", bold: true, children: ["Error: ", error] }) }), (sideQResponse || sideQError) && (_jsxs(Box, { flexDirection: "column", marginBottom: 1, borderStyle: "single", borderColor: "#FDCB6E", paddingLeft: 1, paddingRight: 1, children: [_jsxs(Box, { children: [_jsx(Text, { bold: true, color: "#FDCB6E", children: "/btw " }), _jsx(Text, { dimColor: true, children: sideQQuestion })] }), sideQError ? (_jsx(Box, { children: _jsxs(Text, { color: "#E17055", children: ["Error: ", sideQError] }) })) : (_jsx(Box, { children: _jsx(Text, { color: "#00B894", children: sideQResponse }) })), _jsx(Box, { children: _jsx(Text, { dimColor: true, children: "Esc to dismiss" }) })] })), sideQActive && (_jsx(Box, { marginBottom: 1, children: _jsxs(Text, { color: "#FDCB6E", children: ["  /btw", sideQQuestion ? ` ${sideQQuestion}` : '', " \u2014 answering..."] }) })), showPluginManager && (_jsx(Box, { flexDirection: "column", marginBottom: 1, children: _jsx(PluginManager, { onDone: () => setShowPluginManager(false) }) })), _jsx(Box, { height: 1, children: _jsx(Text, { color: "#6C5CE7", children: spinnerLabel || ' ' }) }), _jsx(InputArea, { loadingRef: loadingRef, askStateRef: askStateRef, setAskState: (v) => setAskState(v), onEnter: handleEnter, onEscape: handleCancel, onCancel: handleCancel, onToggleTools: () => setToolsExpanded(p => !p), onSideQuestion: (val) => { push(val); submitSideQuestion(extractBtwQuestion(val) || ''); }, onForceExit: handleForceExit, history: history, histIdx: histIdx, draftBeforeNav: draftBeforeNav, setHistIdx: setHistIdx, setDraftBeforeNav: setDraftBeforeNav, attachments: attachments, onAttach: attachFile, onRemoveAttachment: removeAttachment })] }));
+                                _jsx(_Fragment, { children: renderAssistantContent(msg.content, msg, thinkingExpanded) }), msg.role === 'user' && Array.isArray(msg.content) && msg.content[0]?.type === 'tool_result' &&
+                                _jsx(Box, { marginLeft: 2, children: renderToolResult(msg.content) }), msg.role === 'system' && (_jsx(Box, { marginBottom: 1, children: _jsx(Text, { dimColor: true, children: typeof msg.content === 'string' ? msg.content : '[system]' }) })), msg.role === 'assistant' && msg.model && msg.timestamp && (_jsx(Box, { flexDirection: "row", justifyContent: "flex-end", marginTop: 1, children: _jsxs(Text, { color: CRAY_THEME.dimmed, children: [msg.model.split('-').slice(1).join('-'), " \u00B7 ", new Date(msg.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })] }) }))] }, key));
+                } }), error && _jsx(Box, { marginY: 1, children: _jsxs(Text, { color: "#E17055", bold: true, children: ["Error: ", error] }) }), (sideQResponse || sideQError) && (_jsxs(Box, { flexDirection: "column", marginBottom: 1, borderStyle: "single", borderColor: "#FDCB6E", paddingLeft: 1, paddingRight: 1, children: [_jsxs(Box, { children: [_jsx(Text, { bold: true, color: "#FDCB6E", children: "/btw " }), _jsx(Text, { dimColor: true, children: sideQQuestion })] }), sideQError ? (_jsx(Box, { children: _jsxs(Text, { color: "#E17055", children: ["Error: ", sideQError] }) })) : (_jsx(Box, { children: _jsx(Text, { color: "#00B894", children: sideQResponse }) })), _jsx(Box, { children: _jsx(Text, { dimColor: true, children: "Esc to dismiss" }) })] })), sideQActive && (_jsx(Box, { marginBottom: 1, children: _jsxs(Text, { color: "#FDCB6E", children: ["  /btw", sideQQuestion ? ` ${sideQQuestion}` : '', " \u2014 answering\u2026"] }) })), showPluginManager && (_jsx(Box, { flexDirection: "column", marginBottom: 1, children: _jsx(PluginManager, { onDone: () => setShowPluginManager(false) }) })), toolProgresses.size > 0 && (_jsx(Box, { flexDirection: "column", marginBottom: 1, children: Array.from(toolProgresses.values()).map((tp, i) => (_jsx(ToolCallBlock, { toolName: tp.name, input: tp.input, status: tp.status, label: tp.label, diff: tp.diff }, i))) })), diffBlocks.length > 0 && (_jsx(Box, { flexDirection: "column", marginBottom: 1, children: diffBlocks.map((db) => (_jsx(DiffBlock, { diff: db.diff, filePath: db.filePath, operation: db.operation, terminalWidth: contentWidth, expanded: diffsExpanded }, db.id))) })), askState && (_jsx(PermissionPrompt, { toolName: askState.toolName, message: askState.message })), taskSummary && !loading && (_jsx(TaskSummary, { data: taskSummary, showDiffs: diffsExpanded, terminalWidth: contentWidth })), _jsx(Box, { height: 1, children: _jsx(Text, { color: "#6C5CE7", children: loading || verifying || cancelling ? `${spinner} ${visibleText}` : ' ' }) }), _jsx(InputArea, { loadingRef: loadingRef, askStateRef: askStateRef, setAskState: (v) => setAskState(v), onEnter: handleEnter, onEscape: handleCancel, onCancel: handleCancel, onToggleTools: () => setToolsExpanded(p => !p), onToggleThinking: () => {
+                    setThinkingExpanded(p => !p);
+                    setDiffsExpanded(p => !p);
+                }, onSideQuestion: (val) => { push(val); submitSideQuestion(extractBtwQuestion(val) || ''); }, onForceExit: handleForceExit, history: history, histIdx: histIdx, draftBeforeNav: draftBeforeNav, setHistIdx: setHistIdx, setDraftBeforeNav: setDraftBeforeNav, attachments: attachments, onAttach: attachFile, onRemoveAttachment: removeAttachment })] }));
 };
-// ─── Assistant content renderer (Claude Code-style concise output) ─────
-/** Tools worth showing in output — the rest are internal housekeeping */
-const VISIBLE_TOOLS = new Set([
-    'read', 'view', 'cat',
-    'write', 'create',
-    'edit', 'modify', 'replace',
-    'bash', 'shell', 'exec',
-    'glob', 'ls', 'find',
-    'grep', 'search', 'rg',
-    'web_fetch', 'web_search',
-    'notebook_read', 'nb_read', 'read_notebook',
-    'notebook_edit', 'nb_edit', 'edit_notebook',
-]);
-/** Collapsible tool section — auto-folded for historical messages */
-const CollapsibleTools = ({ children, count, expanded }) => {
-    const arrow = expanded ? 'v' : '>';
-    return (_jsxs(Box, { flexDirection: "column", children: [_jsx(Box, { children: _jsxs(Text, { color: "#636E72", children: [arrow, " Used ", count, " tool", count !== 1 ? 's' : '', " ", expanded ? '' : '(press e to expand)'] }) }), expanded && _jsx(Box, { flexDirection: "column", marginLeft: 1, children: children })] }));
-};
-function renderAssistantContent(content, toolsExpanded = false) {
+/**
+ * Render assistant message content blocks in Claude Code style:
+ *   ● text…                    (text block with ● prefix + Markdown)
+ *   ∴ Thinking  (o to expand)  (thinking block, collapsed by default)
+ *   ● ToolName (args…)          (tool call one-liner)
+ */
+function renderAssistantContent(content, msg, thinkingExpanded) {
     const blocks = Array.isArray(content) ? content : [];
     const nodes = [];
-    const toolNodes = [];
-    // Pair tool_use with following tool_result, collect standalone blocks
-    let i = 0;
-    while (i < blocks.length) {
+    for (let i = 0; i < blocks.length; i++) {
         const b = blocks[i];
         if (b.type === 'thinking') {
-            nodes.push(_jsx(ThinkingBlock, { lastLine: b.thinking ?? '', firstLine: (b.thinking ?? '').split('\n').find((l) => l.trim())?.trim() ?? '', elapsed: 0, started: true, finished: true, completeElapsed: 0 }, `t-${i}`));
-            i++;
+            const msgElapsed = msg._thinkingElapsed;
+            const thinkingSummary = msg._thinkingSummary;
+            let elapsed;
+            if (msgElapsed != null) {
+                elapsed = msgElapsed;
+            }
+            else if (msg._thinkingStart) {
+                elapsed = (Date.now() - msg._thinkingStart) / 1000;
+            }
+            // Show thinking summary before the thinking block (Claude Code style)
+            if (thinkingSummary) {
+                nodes.push(_jsxs(Box, { flexDirection: "row", marginBottom: 1, children: [_jsx(Box, { flexShrink: 0, minWidth: 2, marginRight: 1, children: _jsx(Text, { color: CRAY_THEME.text, children: BLACK_CIRCLE }) }), _jsx(Box, { flexShrink: 1, children: _jsx(Text, { dimColor: true, italic: true, children: thinkingSummary }) })] }, `ts-${i}`));
+            }
+            nodes.push(_jsx(ThinkingBlock, { thinking: b.thinking ?? '', expanded: thinkingExpanded, elapsed: elapsed }, `t-${i}`));
             continue;
         }
         if (b.type === 'text') {
-            nodes.push(_jsx(Box, { marginTop: nodes.length === 0 ? 0 : 1, children: _jsx(HtmlRenderer, { text: b.text }) }, `x-${i}`));
-            i++;
+            const text = b.text?.trim();
+            if (!text)
+                continue;
+            // Skip empty/placeholder text like "(Verification completed…)" — they're noise
+            if (text === 'Verification completed.' || text === 'Verification complete')
+                continue;
+            nodes.push(_jsxs(Box, { flexDirection: "row", children: [_jsx(Box, { flexShrink: 0, minWidth: 2, marginRight: 1, children: _jsx(Text, { color: CRAY_THEME.text, children: BLACK_CIRCLE }) }), _jsx(Box, { flexShrink: 1, children: _jsx(Markdown, { children: text }) })] }, `x-${i}`));
             continue;
         }
         if (b.type === 'tool_use') {
-            const next = blocks[i + 1];
-            const hasResult = next?.type === 'tool_result';
-            const isError = next?.is_error;
-            // Only show visible tools
-            if (VISIBLE_TOOLS.has(b.name) || isError) {
-                const label = toolOneLiner(b.name, b.input, hasResult ? String(next.content ?? '') : undefined, next?.is_error);
-                const isFileOp = ['read', 'write', 'edit', 'view', 'cat', 'create', 'modify', 'replace'].includes(b.name);
-                toolNodes.push(isFileOp
-                    ? _jsx(Box, { borderStyle: "round", borderColor: "#636E72", paddingLeft: 1, paddingRight: 1, marginBottom: 1, children: _jsx(Text, { color: "#00B894", children: label }) }, `tu-${i}`)
-                    : _jsx(Box, { children: _jsxs(Text, { color: "#00B894", children: ["  ", label] }) }, `tu-${i}`));
-            }
-            i += hasResult ? 2 : 1; // skip the tool_result we consumed
+            const status = msg._toolStatus || 'done';
+            const label = msg._toolLabel || b.name;
+            nodes.push(_jsx(ToolCallBlock, { toolName: b.name, input: b.input, status: status, label: label }, `tu-${i}`));
             continue;
-        }
-        // Standalone tool_result (shouldn't normally happen)
-        if (b.type === 'tool_result') {
-            i++;
-            continue;
-        }
-        i++;
-    }
-    // Insert collapsed tool section after the first text block (or at end)
-    if (toolNodes.length > 0) {
-        const toolSection = _jsx(CollapsibleTools, { count: toolNodes.length, expanded: toolsExpanded, children: toolNodes }, "tools");
-        // Find position after the first text node, or append at the end
-        const textIdx = nodes.findIndex(n => React.isValidElement(n) && n.key?.startsWith('x-'));
-        if (textIdx >= 0) {
-            nodes.splice(textIdx + 1, 0, toolSection);
-        }
-        else {
-            nodes.push(toolSection);
         }
     }
     return nodes;
 }
-function toolOneLiner(name, input, result, isError) {
-    switch (name) {
-        case 'read':
-        case 'view':
-        case 'cat': {
-            const fp = String(input.file_path ?? '');
-            const fn = fp.split(/[/\\]/).pop() || fp;
-            const lines = result ? result.split('\n').length : 0;
-            return `Read ${fn}${lines ? ` (${lines} lines)` : ''}`;
-        }
-        case 'write':
-        case 'create': {
-            const fp = String(input.file_path ?? '');
-            const fn = fp.split(/[/\\]/).pop() || fp;
-            const status = isError ? ` ❌ ${(result ?? '').slice(0, 40)}` : '';
-            return `Write ${fn}${status}`;
-        }
-        case 'edit':
-        case 'modify':
-        case 'replace': {
-            const fp = String(input.file_path ?? '');
-            const fn = fp.split(/[/\\]/).pop() || fp;
-            const old = String(input.old_string ?? '').replace(/\n/g, '↵').slice(0, 60);
-            return `Edit ${fn} — "${old}"`;
-        }
-        case 'bash':
-        case 'shell':
-        case 'exec': {
-            const cmd = String(input.command ?? '').replace(/\n/g, '; ').slice(0, 80);
-            const status = isError ? ' (failed)' : '';
-            return `$ ${cmd}${status}`;
-        }
-        case 'glob':
-        case 'ls':
-        case 'find': {
-            const p = String(input.pattern ?? '');
-            const count = result ? result.split('\n').filter(Boolean).length : 0;
-            return `Glob ${p}${count ? ` → ${count} files` : ''}`;
-        }
-        case 'grep':
-        case 'search':
-        case 'rg': {
-            const p = String(input.pattern ?? '');
-            const count = result ? result.split('\n').filter(Boolean).length : 0;
-            return `Grep "${p.slice(0, 60)}"${count ? ` → ${count} matches` : ''}`;
-        }
-        case 'web_fetch':
-        case 'fetch': {
-            const u = String(input.url ?? '');
-            return `Fetch ${u.slice(0, 60)}`;
-        }
-        case 'web_search':
-        case 'search_web': {
-            const q = String(input.query ?? '');
-            return `Search "${q.slice(0, 50)}"`;
-        }
-        case 'notebook_read':
-        case 'nb_read':
-        case 'read_notebook': {
-            const fp = String(input.file_path ?? '');
-            const fn = fp.split(/[/\\]/).pop() || fp;
-            const pages = input.pages ? ` cells ${input.pages}` : '';
-            return `Notebook ${fn}${pages}`;
-        }
-        case 'notebook_edit':
-        case 'nb_edit':
-        case 'edit_notebook': {
-            const fp = String(input.notebook_path ?? '');
-            const fn = fp.split(/[/\\]/).pop() || fp;
-            const mode = input.edit_mode === 'delete' ? 'Delete cell' : input.edit_mode === 'insert' ? 'Insert cell' : 'Edit cell';
-            return `${mode} in ${fn}`;
-        }
-        default:
-            return `${name}`;
-    }
+/**
+ * Render tool_result user messages. Only show on error — normal results are noise.
+ */
+function renderToolResult(content) {
+    const blocks = Array.isArray(content) ? content : [];
+    if (blocks.length === 0)
+        return null;
+    const tr = blocks[0];
+    if (tr?.type !== 'tool_result')
+        return null;
+    // Only show error results
+    if (!tr.is_error)
+        return null;
+    const resultText = typeof tr.content === 'string'
+        ? tr.content
+        : Array.isArray(tr.content)
+            ? tr.content.map((c) => c.text ?? '').join('')
+            : '';
+    if (!resultText)
+        return null;
+    return (_jsx(Box, { marginLeft: 4, children: _jsx(Text, { color: CRAY_THEME.error, children: resultText.slice(0, 120).replace(/\n/g, ' ') }) }));
 }
 // ─── Extract image path from clipboard paste data ────────────────────
 function extractPastedImage(input) {

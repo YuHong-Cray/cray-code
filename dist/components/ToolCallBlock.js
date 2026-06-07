@@ -1,10 +1,24 @@
 import { jsx as _jsx, jsxs as _jsxs } from "react/jsx-runtime";
 import { Text, Box } from 'ink';
-import Spinner from 'ink-spinner';
-export const ToolCallBlock = ({ toolName, input, status, result, progress }) => {
-    const label = getToolLabel(toolName, input);
-    return (_jsxs(Box, { flexDirection: "column", marginLeft: 2, children: [_jsxs(Box, { children: [status === 'running' && _jsx(Spinner, { type: "dots" }), status === 'pending' && _jsx(Text, { color: "#636E72", children: "  \u23F3 " }), status === 'done' && _jsx(Text, { color: "#00B894", children: "  \u2705 " }), status === 'error' && _jsx(Text, { color: "#E17055", children: "  \u274C " }), status === 'cancelled' && _jsx(Text, { color: "#FDCB6E", children: "  \u23F9\uFE0F " }), _jsxs(Text, { color: status === 'error' ? '#E17055' : status === 'cancelled' ? '#FDCB6E' : '#74B9FF', children: [" ", label] })] }), progress && status === 'running' && (_jsx(Box, { marginLeft: 4, children: _jsx(Text, { dimColor: true, children: progress.split('\n').slice(-3).map((l) => l.slice(0, 100)).join('\n') }) })), result && status === 'error' && (_jsx(Box, { marginLeft: 4, children: _jsx(Text, { color: "#E17055", children: result.slice(0, 200) }) }))] }));
+import { BLACK_CIRCLE } from '../constants/figures.js';
+import { CRAY_THEME } from '../branding/theme.js';
+import { formatStats } from './DiffBlock.js';
+// ─── Spinner frames ─────────────────────────────────────────────
+const SPINNER_FRAMES = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+let globalFrame = 0;
+// ─── Component ─────────────────────────────────────────────────
+export const ToolCallBlock = ({ toolName, input, status, result, label, diff }) => {
+    const displayLabel = label || getToolLabel(toolName, input);
+    const spinnerIdx = globalFrame % SPINNER_FRAMES.length;
+    // Determine diff stats text for write/edit tools
+    const diffStatsText = diff && status === 'done' ? `  ${formatStats(diff)}` : null;
+    return (_jsxs(Box, { flexDirection: "column", marginLeft: 2, marginBottom: 1, children: [_jsxs(Box, { children: [status === 'pending' && (_jsx(Box, { minWidth: 2, children: _jsx(Text, { color: CRAY_THEME.dimmed, children: BLACK_CIRCLE }) })), status === 'running' && (_jsx(Box, { minWidth: 2, children: _jsx(Text, { color: CRAY_THEME.primary, children: SPINNER_FRAMES[spinnerIdx] }) })), status === 'done' && (_jsx(Box, { minWidth: 2, children: _jsx(Text, { color: CRAY_THEME.success, children: BLACK_CIRCLE }) })), status === 'error' && (_jsx(Box, { minWidth: 2, children: _jsx(Text, { color: CRAY_THEME.error, children: BLACK_CIRCLE }) })), status === 'cancelled' && (_jsx(Box, { minWidth: 2, children: _jsx(Text, { color: CRAY_THEME.warning, children: BLACK_CIRCLE }) })), _jsx(Text, { bold: true, color: status === 'error'
+                            ? CRAY_THEME.error
+                            : status === 'cancelled'
+                                ? CRAY_THEME.warning
+                                : CRAY_THEME.text, children: getToolFacingName(toolName) }), _jsxs(Text, { color: CRAY_THEME.dimmed, children: ["  (", displayLabel, ")"] }), diffStatsText && (_jsx(Text, { color: CRAY_THEME.accent, children: diffStatsText }))] }), result && status === 'error' && (_jsx(Box, { marginLeft: 4, children: _jsx(Text, { color: CRAY_THEME.error, children: result.slice(0, 200) }) }))] }));
 };
+// ─── Tool Label Helper ──────────────────────────────────────────
 function getToolLabel(name, input) {
     switch (name) {
         case 'read':
@@ -12,72 +26,123 @@ function getToolLabel(name, input) {
         case 'cat': {
             const fp = String(input.file_path ?? '');
             const fn = fp.split(/[/\\]/).pop() || fp;
-            return `读取 ${fn}`;
+            return fn;
         }
         case 'write':
         case 'create': {
             const fp = String(input.file_path ?? '');
             const fn = fp.split(/[/\\]/).pop() || fp;
-            return `写入 ${fn}`;
+            return fn;
         }
         case 'edit':
         case 'modify':
         case 'replace': {
             const fp = String(input.file_path ?? '');
             const fn = fp.split(/[/\\]/).pop() || fp;
-            return `编辑 ${fn}`;
+            const old = String(input.old_string ?? '').replace(/\n/g, '↵').slice(0, 60);
+            return `${fn} — "${old}"`;
         }
         case 'bash':
         case 'shell':
         case 'exec': {
-            const cmd = String(input.command ?? '').slice(0, 60);
-            return `$ ${cmd}`;
+            let cmd = String(input.command ?? '').replace(/\n/g, '; ');
+            cmd = cmd.replace(/^powershell\s+-Command\s+"/, '').replace(/"$/, '');
+            cmd = cmd.replace(/^cmd\s+\/c\s+/, '');
+            // Strip auto-injected cd prefix for cleanliness
+            cmd = cmd.replace(/^cd\s+"[^"]*"\s*&&\s*/, '');
+            cmd = cmd.replace(/^cd\s+'[^']*'\s*&&\s*/, '');
+            return cmd.slice(0, 40) + (cmd.length > 40 ? '…' : '');
         }
         case 'glob':
         case 'ls':
         case 'find': {
-            const p = String(input.pattern ?? '');
-            return `搜索文件: ${p}`;
+            return String(input.pattern ?? '');
         }
         case 'grep':
         case 'search':
         case 'rg': {
-            const p = String(input.pattern ?? '');
-            return `搜索内容: /${p}/`;
+            return `"${String(input.pattern ?? '').slice(0, 60)}"`;
         }
         case 'web_fetch':
-        case 'fetch':
-        case 'curl': {
-            const u = String(input.url ?? '');
-            return `抓取 ${u.slice(0, 50)}`;
+        case 'fetch': {
+            return String(input.url ?? '').slice(0, 60);
         }
         case 'web_search':
         case 'search_web': {
-            const q = String(input.query ?? '');
-            return `搜索: "${q.slice(0, 40)}"`;
+            return `"${String(input.query ?? '').slice(0, 50)}"`;
         }
         case 'agent':
         case 'task': {
-            const d = String(input.description ?? '');
-            return `生成子Agent: ${d}`;
-        }
-        case 'skill':
-        case 'use_skill': {
-            const s = String(input.skill ?? '');
-            return `使用技能: ${s}`;
+            const desc = String(input.description ?? '');
+            return desc.length > 50 ? desc.slice(0, 47) + '...' : desc;
         }
         case 'todo_write':
         case 'todos': {
             const c = input.todos?.length ?? 0;
-            return `更新任务列表 (${c} 项)`;
+            return `${c} items`;
         }
         case 'ask_user':
         case 'ask': {
             const qs = input.questions?.length ?? 0;
-            return `询问用户 (${qs} 个问题)`;
+            return `${qs} questions`;
         }
         default:
-            return `${name}(${JSON.stringify(input).slice(0, 60)})`;
+            return JSON.stringify(input).slice(0, 60);
     }
+}
+// ─── User-Facing Tool Name ──────────────────────────────────────
+function getToolFacingName(name) {
+    switch (name) {
+        case 'read':
+        case 'view':
+        case 'cat':
+            return 'Read';
+        case 'write':
+        case 'create':
+            return 'Write';
+        case 'edit':
+        case 'modify':
+        case 'replace':
+            return 'Edit';
+        case 'bash':
+        case 'shell':
+        case 'exec':
+            return 'Bash';
+        case 'glob':
+        case 'ls':
+        case 'find':
+            return 'Glob';
+        case 'grep':
+        case 'search':
+        case 'rg':
+            return 'Grep';
+        case 'web_fetch':
+        case 'fetch':
+            return 'Fetch';
+        case 'web_search':
+        case 'search_web':
+            return 'Search';
+        case 'agent':
+        case 'task':
+            return 'Agent';
+        case 'todo_write':
+            return 'TodoWrite';
+        case 'ask_user':
+        case 'ask':
+            return 'Ask';
+        case 'notebook_read':
+            return 'NbRead';
+        case 'notebook_edit':
+            return 'NbEdit';
+        default:
+            return name;
+    }
+}
+/**
+ * Increment the global spinner frame counter.
+ * Called by the REPL on each render tick to animate running tools.
+ */
+export function tickSpinner() {
+    globalFrame++;
 }
 //# sourceMappingURL=ToolCallBlock.js.map

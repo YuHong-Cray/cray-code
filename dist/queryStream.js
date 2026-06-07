@@ -88,15 +88,20 @@ function buildCompactSummary(conv, keepIdx) {
 }
 // ─── Main query loop ───────────────────────────────────────────────
 export async function* queryStream(input, cb) {
+    const startTime = Date.now();
     const { prompt, context, systemPrompt, allowedTools, isSubAgent = false } = input;
     const messages = [];
     const { modelConfig } = context;
     const provider = modelConfig.provider;
     const model = input.model ?? modelConfig.model;
     const apiKey = modelConfig.apiKey;
+    /** Yield a done event with elapsed time pre-populated */
+    function doneEvent(turns = 0) {
+        return { type: 'done', messages, totalTurns: turns, elapsedMs: Date.now() - startTime };
+    }
     if (!apiKey && provider !== 'ollama') {
         yield { type: 'error', message: 'No API key configured. Run `cray --setup` first.' };
-        yield { type: 'done', messages: [], totalTurns: 0 };
+        yield doneEvent(0);
         return;
     }
     const fullSystemPrompt = buildSP(context, systemPrompt, isSubAgent);
@@ -146,13 +151,13 @@ export async function* queryStream(input, cb) {
         // ── Turn limit check ────────────────────────────────────────
         if (tc >= maxTurns) {
             yield { type: 'error', message: `Max turns (${maxTurns}) reached. Task incomplete. Consider breaking it into smaller steps.` };
-            yield { type: 'done', messages, totalTurns: tc };
+            yield doneEvent(tc);
             return;
         }
         // ── Token budget guard ───────────────────────────────────────
         if (totalOut > MAX_TOTAL_OUTPUT_TOKENS) {
             yield { type: 'error', message: `Token budget exceeded (${totalOut} output tokens). Forcing exit.` };
-            yield { type: 'done', messages, totalTurns: tc };
+            yield doneEvent(tc);
             return;
         }
         // ── Abort check ─────────────────────────────────────────────
@@ -199,7 +204,7 @@ export async function* queryStream(input, cb) {
             catch (err) {
                 if (err.name === 'AbortError') {
                     yield { type: 'cancelled', message: 'Cancelled by user.' };
-                    yield { type: 'done', messages, totalTurns: tc };
+                    yield doneEvent(tc);
                     return;
                 }
                 // Transient errors: 429 (rate limit), 503 (unavailable)
@@ -212,12 +217,12 @@ export async function* queryStream(input, cb) {
                     continue;
                 }
                 yield { type: 'error', message: `LLM call failed: ${err.message}` };
-                yield { type: 'done', messages, totalTurns: tc };
+                yield doneEvent(tc);
                 return;
             }
         }
         if (!resp) {
-            yield { type: 'done', messages, totalTurns: tc };
+            yield doneEvent(tc);
             return;
         }
         totalIn += resp.usage.inputTokens;
@@ -232,7 +237,7 @@ export async function* queryStream(input, cb) {
         }
         if (lowOutputStreak >= MAX_LOW_OUTPUT_TURNS) {
             yield { type: 'error', message: `Model stopped producing output (${MAX_LOW_OUTPUT_TURNS} consecutive empty turns). Forcing exit.` };
-            yield { type: 'done', messages, totalTurns: tc };
+            yield doneEvent(tc);
             return;
         }
         if (resp.thinking) {
@@ -262,6 +267,10 @@ export async function* queryStream(input, cb) {
                     'IMPORTANT: Do NOT run GUI apps, games, or anything that opens a window.',
                     'Only run terminal-based checks like python -c imports and file reads.',
                     '',
+                    'IMPORTANT: After verification, CLEAN UP any temporary test files you created',
+                    'during this step (e.g., check_*.py, test_*.py, verify_*.py). Delete them using',
+                    'rm/remove commands. Do NOT leave test artifacts on disk.',
+                    '',
                     'If issues found, fix them immediately. Then confirm and present the result.',
                 ].join('\n');
                 conversation.push({ role: 'user', content: verifyMsg });
@@ -288,7 +297,7 @@ export async function* queryStream(input, cb) {
                 content: cont,
             });
             yield { type: 'turn_end', turn: tc, usage: resp.usage, totalInputTokens: totalIn, totalOutputTokens: totalOut };
-            yield { type: 'done', messages, totalTurns: tc };
+            yield doneEvent(tc);
             return;
         }
         // ── Tool calls detected ─────────────────────────────────────
@@ -310,7 +319,7 @@ export async function* queryStream(input, cb) {
             });
             yield { type: 'turn_end', turn: tc, usage: resp.usage, totalInputTokens: totalIn, totalOutputTokens: totalOut };
             yield { type: 'verification', phase: 'done' };
-            yield { type: 'done', messages, totalTurns: tc };
+            yield doneEvent(tc);
             return;
         }
         // ── Build assistant message with tool calls ──
@@ -455,7 +464,7 @@ export async function* queryStream(input, cb) {
             totalOutputTokens: totalOut,
         };
     }
-    yield { type: 'done', messages, totalTurns: tc };
+    yield doneEvent(tc);
 }
 // ─── Permission resolution — bridged from the REPL's askState ─────────
 let permissionResolver = null;
@@ -777,7 +786,24 @@ function historyToConversation(history, newPrompt) {
 function buildSP(ctx, cp, sub) {
     // When no custom override, use the full context prompt from context.ts
     if (!sub && !cp && ctx.systemPromptParts?.length) {
-        return ctx.systemPromptParts.join('\n');
+        let base = ctx.systemPromptParts.join('\n');
+        // Append output style prompt if configured
+        try {
+            const { loadConfig: _lc } = require('./utils/configStore.js');
+            const cfg = _lc();
+            const styleName = cfg.outputStyle;
+            if (styleName && styleName !== 'default') {
+                const { getOutputStylePrompt, isValidOutputStyle } = require('./constants/outputStyles.js');
+                if (isValidOutputStyle(styleName)) {
+                    const stylePrompt = getOutputStylePrompt(styleName);
+                    if (stylePrompt) {
+                        base += '\n\n─── Output Style ───\n' + stylePrompt;
+                    }
+                }
+            }
+        }
+        catch { /* non-fatal */ }
+        return base;
     }
     const p = [];
     if (sub) {
@@ -794,6 +820,7 @@ function buildSP(ctx, cp, sub) {
     if (cp)
         p.push(cp);
     p.push("Use tools when needed. Be concise. Respond in the user's language.");
+    p.push("CLEANUP: After making changes and verifying them, delete any temporary test files (check_*.py, test_*.py, verify_*.py, temp_*.py, etc.) that you created during the task. Do not leave test artifacts on disk.");
     return p.join('\n');
 }
 function convTools(tp) {

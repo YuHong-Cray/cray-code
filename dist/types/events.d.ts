@@ -73,6 +73,8 @@ export interface DoneEvent {
     type: 'done';
     messages: Message[];
     totalTurns: number;
+    /** Total elapsed time in milliseconds (from start to done) */
+    elapsedMs?: number;
 }
 export interface PermissionAskEvent {
     type: 'permission_ask';
