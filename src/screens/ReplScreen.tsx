@@ -993,13 +993,40 @@ const ReplScreen: React.FC<ReplScreenProps> = ({ cray, initialPrompt }) => {
         }
         touchedFilesRef.current = new Map();
 
+        // Flush any short streaming text not yet displayed (<200 chars threshold in onText)
+        const flushKeys = Object.keys(streamTextsRef.current);
+        if (flushKeys.length > 0) {
+          setMessages((prev) => {
+            let updated = [...prev];
+            for (const k of flushKeys) {
+              const text = streamTextsRef.current[k]?.trim();
+              if (text) {
+                const exists = updated.some((m) => m.id === `msg-stream-text-final-${k}`);
+                if (!exists) {
+                  updated.push({
+                    role: 'assistant' as const,
+                    id: `msg-stream-text-final-${k}`,
+                    timestamp: Date.now(),
+                    model: '',
+                    stopReason: 'end_turn' as any,
+                    usage: { inputTokens: 0, outputTokens: 0 },
+                    content: [{ type: 'text' as const, text }],
+                  });
+                }
+              }
+              delete streamTextsRef.current[k];
+            }
+            return updated;
+          });
+        }
+
         // Clear all live tool progress
         setToolProgresses(new Map());
         const newMsgs = event.messages;
         const realMsgs = newMsgs.filter((m) => m.role === 'assistant' || m.role === 'user');
         setMessages((prev) => {
           const cleaned = prev.filter(
-            (m) => !m.id.startsWith('tool-') && !m.id.startsWith('tr-') && !m.id.startsWith('msg-stream-text-') && !m.id.startsWith('thinking-'),
+            (m) => !m.id.startsWith('tool-') && !m.id.startsWith('tr-') && !m.id.startsWith('msg-stream-text-') && !m.id.startsWith('thinking-') && !m.id.startsWith('msg-stream-text-final-'),
           );
           const ids = new Set(cleaned.map((m) => m.id));
           return [...cleaned, ...realMsgs.filter((m) => !ids.has(m.id))];
