@@ -775,11 +775,13 @@ async function callO(i: LLMStreamIn) {
     }
   }
 
+  let toolCallIdCounter = 0;
+
   for (const [, tc] of deltas) {
     if (tc.name) {
       let inp: Record<string, unknown> = {};
       try { inp = JSON.parse(tc.args || '{}'); } catch { inp = { raw: tc.args }; }
-      fcs.push({ type: 'tool_use', id: tc.id || `call-${Date.now()}`, name: tc.name, input: inp });
+      fcs.push({ type: 'tool_use', id: tc.id || `call-${Date.now()}-${toolCallIdCounter++}`, name: tc.name, input: inp });
     }
   }
 

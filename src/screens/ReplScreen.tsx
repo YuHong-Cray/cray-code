@@ -513,7 +513,7 @@ const ReplScreen: React.FC<ReplScreenProps> = ({ cray, initialPrompt }) => {
     const active = loading || verifying || cancelling;
     if (!active) { idleRef.current = true; setSpinnerTick(0); return; }
     idleRef.current = false;
-    const iv = setInterval(() => { setSpinnerTick(t => t + 1); tickSpinner(); }, 100);
+    const iv = setInterval(() => { setSpinnerTick(t => t + 1); tickSpinner(); }, 250);
     return () => clearInterval(iv);
   }, [loading, verifying, cancelling]);
 
