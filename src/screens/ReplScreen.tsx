@@ -671,6 +671,7 @@ const ReplScreen: React.FC<ReplScreenProps> = ({ cray, initialPrompt }) => {
     if (taskSummaryRef.current) prevTaskSummaryRef.current = taskSummaryRef.current;
     setTaskSummary(null);
     setDiffBlocks([]);
+    setDiffsExpanded(false);
     toolInputsRef.current = new Map();
     diffCacheRef.current = new Map();
     fileToolIdRef.current = new Map();
