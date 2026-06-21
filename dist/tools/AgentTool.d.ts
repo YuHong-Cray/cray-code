@@ -48,13 +48,13 @@ export declare const AgentTool: ToolDef<z.ZodObject<{
     description: string;
     prompt: string;
     run_in_background: boolean;
-    model?: "sonnet" | "opus" | "haiku" | undefined;
+    model?: "haiku" | "sonnet" | "opus" | undefined;
     subagent_type?: string | undefined;
     isolation?: "worktree" | undefined;
 }, {
     description: string;
     prompt: string;
-    model?: "sonnet" | "opus" | "haiku" | undefined;
+    model?: "haiku" | "sonnet" | "opus" | undefined;
     subagent_type?: string | undefined;
     run_in_background?: boolean | undefined;
     isolation?: "worktree" | undefined;

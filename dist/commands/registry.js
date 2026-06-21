@@ -54,10 +54,33 @@ registerCommand({
     },
 });
 registerCommand({
-    name: 'clear', description: 'Clear conversation history', category: 'session',
+    name: 'clear', description: 'Clear conversation history and delete saved session', category: 'session',
     userInvocable: true,
-    async execute() {
-        return { success: true, message: 'Conversation cleared. Start a new topic.' };
+    async execute(_args, ctx) {
+        const { setAppState } = await import('../state/AppState.js');
+        const { getCurrentSessionId, setCurrentSessionId, deleteSession, deleteLastSession, generateSessionId } = await import('../services/sessionStorage.js');
+        // 1. Delete the persisted session file so it doesn't come back after restart
+        const oldSid = getCurrentSessionId();
+        if (oldSid) {
+            await deleteSession(ctx.cwd, oldSid);
+        }
+        // 2. Delete the last-session.json pointer so auto-resume doesn't find it
+        await deleteLastSession();
+        // 3. Generate a brand new session ID so subsequent messages go to a fresh file
+        const newSid = generateSessionId();
+        setCurrentSessionId(newSid);
+        // 4. Clear in-memory state
+        setAppState((prev) => ({
+            ...prev,
+            messages: [],
+            todos: [],
+            sessionId: newSid,
+        }));
+        // 5. Clear the toolContext message list so the LLM sees a fresh conversation
+        if (ctx._toolContext) {
+            ctx._toolContext.messages = [];
+        }
+        return { success: true, message: 'Conversation cleared. Session file deleted. Start a new topic.', action: 'clear', data: { newSessionId: newSid } };
     },
 });
 registerCommand({
@@ -82,14 +105,31 @@ registerCommand({
             lines.push('Resume: /resume <session-id>');
             return { success: true, message: lines.join('\n') };
         }
-        // Resume specific session
+        // Resume specific session — actually load messages into current context
         const messages = await loadSession(ctx.cwd, sid);
         if (!messages.length)
             return { success: false, message: `Session "${sid}" not found. Use /resume without args to list available sessions.` };
+        // Inject loaded messages into global state so the conversation continues
+        try {
+            const { setAppState } = await import('../state/AppState.js');
+            const { setCurrentSessionId } = await import('../services/sessionStorage.js');
+            setCurrentSessionId(sid);
+            setAppState((prev) => ({
+                ...prev,
+                messages: [...messages],
+                sessionId: sid,
+            }));
+            // Also clear and repopulate the toolContext
+            if (ctx._toolContext) {
+                ctx._toolContext.messages = [...messages];
+            }
+        }
+        catch { /* state may not be initialized yet */ }
         return {
             success: true,
-            message: `Loaded ${messages.length} messages from session "${sid}". Restart to resume: cray --resume ${sid}`,
+            message: `Resumed session "${sid}" with ${messages.length} messages. You can now continue the conversation.`,
             data: { sessionId: sid, messageCount: messages.length },
+            action: 'resume',
         };
     },
 });
@@ -164,6 +204,40 @@ registerCommand({
     async execute(args, _ctx) {
         const t = args[0] || 'dark';
         return { success: true, message: `Theme set to: ${t}. Restart to apply.` };
+    },
+});
+registerCommand({
+    name: 'output-style', aliases: ['style', 'output'],
+    description: 'Set the AI output style (default, explanatory, learning)', category: 'config',
+    userInvocable: true, argumentHint: '<default|explanatory|learning>',
+    async execute(args, _ctx) {
+        const { getAvailableOutputStyles, isValidOutputStyle, getOutputStyleDescription } = await import('../constants/outputStyles.js');
+        if (!args[0]) {
+            // List available styles
+            const styles = getAvailableOutputStyles();
+            const lines = ['Available output styles:', ''];
+            for (const s of styles) {
+                const desc = getOutputStyleDescription(s);
+                const marker = s === 'default' ? ' (active)' : '';
+                lines.push(`  ${s}${marker} — ${desc}`);
+            }
+            lines.push('');
+            lines.push('Switch: /output-style <name>');
+            lines.push('Active: The current style is applied immediately via system prompt.');
+            return { success: true, message: lines.join('\n') };
+        }
+        const style = args[0].toLowerCase();
+        if (!isValidOutputStyle(style)) {
+            const valid = getAvailableOutputStyles().join(' | ');
+            return { success: false, message: `Unknown style: "${style}". Valid styles: ${valid}` };
+        }
+        // Persist the style to config
+        const { loadConfig, saveConfig } = await import('../utils/configStore.js');
+        const cfg = loadConfig();
+        cfg.outputStyle = style;
+        saveConfig(cfg);
+        const desc = getOutputStyleDescription(style);
+        return { success: true, message: `Output style set to: ${style}\n${desc}\n\nThis takes effect on the next message.` };
     },
 });
 registerCommand({

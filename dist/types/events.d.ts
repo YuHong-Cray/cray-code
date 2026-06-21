@@ -2,17 +2,29 @@
  * events.ts — Query event types for Cray Code.
  *
  * Mirrors Claude Code's pattern: query() yields typed events that the
- * React/Ink REPL consumes via for-await and dispatches to state updates.
+ * React/Ink REPL consumes via for-await and dispatches to state updates via
+ * handleMessageFromStream().
  *
- * Event flow:
- *   thinking_delta (repeat) → text_delta (repeat) → tool_use → tool_result
- *   → [repeat tool_use/tool_result per turn] → done
+ * Events flow:
+ *   request_start
+ *   → stream_event (stream_request_start)
+ *   → stream_event (message_start)        [TTFT recorded]
+ *   → stream_event (content_block_start)  [text/thinking/tool_use]
+ *   → stream_event (content_block_delta)  [repeated for each chunk]
+ *   → stream_event (content_block_stop)
+ *   → stream_event (message_stop)
+ *   → tool_start → tool_end  [per tool_use]
+ *   → turn_end
+ *   → [repeat for multi-turn tool loops]
+ *   → done
  */
 import type { Message, TokenUsage } from './message.js';
-export interface ThinkingDeltaEvent {
-    type: 'thinking_delta';
-    text: string;
-    turn: number;
+import type { LLMStreamEvent } from '../services/llm.js';
+export interface StreamWrapperEvent {
+    type: 'stream_event';
+    event: LLMStreamEvent;
+    /** Time-to-first-token in ms (set on message_start) */
+    ttftMs?: number;
 }
 export interface ThinkingDoneEvent {
     type: 'thinking_done';
@@ -45,6 +57,8 @@ export interface ToolEndEvent {
     toolName: string;
     result: string;
     isError: boolean;
+    /** Human-readable title from the tool's return (e.g. "Read: foo.py (lines 1-200 of 2000)") */
+    title?: string;
     newMessages?: Message[];
     contextModifier?: (ctx: any) => any;
     turn: number;
@@ -88,5 +102,17 @@ export interface VerificationEvent {
     phase: 'start' | 'done';
     message?: string;
 }
-export type QueryEvent = ThinkingDeltaEvent | ThinkingDoneEvent | TextDeltaEvent | ToolStartEvent | ToolProgressEvent | ToolEndEvent | TurnEndEvent | RequestStartEvent | ErrorEvent | CancelledEvent | DoneEvent | PermissionAskEvent | VerificationEvent;
+/** Yields individual messages from the done event for clean React integration */
+export interface AssistantMessageEvent {
+    type: 'assistant';
+    message: Message;
+    /** Thinking metadata from the turn */
+    thinkingElapsed?: number;
+    thinkingSummary?: string;
+}
+export interface UserMessageEvent {
+    type: 'user';
+    message: Message;
+}
+export type QueryEvent = StreamWrapperEvent | ThinkingDoneEvent | TextDeltaEvent | ToolStartEvent | ToolProgressEvent | ToolEndEvent | TurnEndEvent | RequestStartEvent | ErrorEvent | CancelledEvent | DoneEvent | PermissionAskEvent | VerificationEvent | AssistantMessageEvent | UserMessageEvent;
 //# sourceMappingURL=events.d.ts.map

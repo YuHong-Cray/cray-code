@@ -118,6 +118,7 @@ export async function* queryStream(input, cb) {
     let compacted = false;
     let prevPlanMode = false; // track plan mode transitions
     let lowOutputStreak = 0; // consecutive turns with tiny output (diminishing returns)
+    let thinkingStartMs = 0; // wall-clock time when thinking started (for accurate elapsed)
     /**
      * Apply plan mode restrictions and inject directive on activation.
      * Called before each API invoke to react to contextModifier-driven planMode changes.
@@ -185,6 +186,8 @@ export async function* queryStream(input, cb) {
         yield { type: 'request_start', turn: tc, model };
         // Re-apply plan mode restrictions per turn (plan mode can change via contextModifier)
         enforcePlanMode();
+        // Track thinking wall-clock start for accurate elapsed display
+        thinkingStartMs = Date.now();
         // ── Call API with retry ─────────────────────────────────────
         let resp = null;
         for (let retry = 0; retry <= MAX_API_RETRIES; retry++) {
@@ -241,7 +244,11 @@ export async function* queryStream(input, cb) {
             return;
         }
         if (resp.thinking) {
-            yield { type: 'thinking_done', fullText: resp.thinking, elapsed: 0, turn: tc };
+            // Track actual thinking elapsed time from start of turn to the time
+            // thinking_done is yielded (this is a rough wall-clock estimate, but
+            // far more useful than hardcoding 0 which shows "Thinking 0.0s").
+            const thinkingElapsed = thinkingStartMs > 0 ? (Date.now() - thinkingStartMs) / 1000 : 0;
+            yield { type: 'thinking_done', fullText: resp.thinking, elapsed: thinkingElapsed, turn: tc };
         }
         // ── No tool calls → text response ────────────────────
         if (!resp.toolCalls || resp.toolCalls.length === 0) {
@@ -698,6 +705,7 @@ async function callO(i) {
             }
         }
     }
+    let toolCallIdCounter = 0;
     for (const [, tc] of deltas) {
         if (tc.name) {
             let inp = {};
@@ -707,7 +715,7 @@ async function callO(i) {
             catch {
                 inp = { raw: tc.args };
             }
-            fcs.push({ type: 'tool_use', id: tc.id || `call-${Date.now()}`, name: tc.name, input: inp });
+            fcs.push({ type: 'tool_use', id: tc.id || `call-${Date.now()}-${toolCallIdCounter++}`, name: tc.name, input: inp });
         }
     }
     return {

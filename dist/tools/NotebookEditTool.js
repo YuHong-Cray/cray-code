@@ -8,6 +8,7 @@ import { readFile, writeFile } from 'fs/promises';
 import { existsSync, mkdirSync } from 'fs';
 import * as path from 'path';
 import { buildTool } from '../Tool.js';
+import { invalidateFileCache } from '../services/fileCache.js';
 export const NOTEBOOK_EDIT_TOOL_NAME = 'notebook_edit';
 const inputSchema = z.object({
     notebook_path: z.string().describe('The absolute path to the Jupyter notebook file'),
@@ -48,6 +49,14 @@ export const NotebookEditTool = buildTool({
         };
     },
     async call(input, context) {
+        if (!input.notebook_path) {
+            return {
+                data: '',
+                content: 'Error: notebook_path is required. Provide the absolute path to the .ipynb file.',
+                isError: true,
+                title: 'NotebookEdit Error',
+            };
+        }
         const notebookPath = path.resolve(input.notebook_path);
         try {
             if (!existsSync(notebookPath)) {
@@ -63,6 +72,7 @@ export const NotebookEditTool = buildTool({
                     if (!existsSync(dir))
                         mkdirSync(dir, { recursive: true });
                     await writeFile(notebookPath, JSON.stringify(newNb, null, 2), 'utf-8');
+                    invalidateFileCache(notebookPath);
                     return {
                         data: `Created new notebook: ${path.basename(notebookPath)}`,
                         content: `Created new notebook: ${path.basename(notebookPath)}. Use notebook_edit with edit_mode="insert" to add cells.`,
@@ -107,6 +117,7 @@ export const NotebookEditTool = buildTool({
                 const removed = nb.cells[idx];
                 nb.cells.splice(idx, 1);
                 await writeFile(notebookPath, JSON.stringify(nb, null, 2), 'utf-8');
+                invalidateFileCache(notebookPath);
                 const cellLabel = removed.cell_type === 'code'
                     ? `[${removed.execution_count ?? ' '}] ${(removed.source.join('') || '').slice(0, 60)}`
                     : `[markdown] ${(removed.source.join('') || '').slice(0, 60)}`;
@@ -144,6 +155,7 @@ export const NotebookEditTool = buildTool({
                     nb.cells.unshift(newCell);
                 }
                 await writeFile(notebookPath, JSON.stringify(nb, null, 2), 'utf-8');
+                invalidateFileCache(notebookPath);
                 const pos = input.cell_id
                     ? `after cell ${nb.cells.findIndex((c) => c.id === input.cell_id)}`
                     : 'at beginning';
@@ -189,6 +201,7 @@ export const NotebookEditTool = buildTool({
                 }
             }
             await writeFile(notebookPath, JSON.stringify(nb, null, 2), 'utf-8');
+            invalidateFileCache(notebookPath);
             const preview = input.new_source.slice(0, 60);
             return {
                 data: `Replaced cell ${cellIdx + 1} (id: ${input.cell_id})`,

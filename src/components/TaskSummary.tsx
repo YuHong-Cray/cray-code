@@ -32,16 +32,20 @@ export interface TaskSummaryData {
   duration?: string;
   /** Total turns taken */
   totalTurns?: number;
+  /** Human-readable description of what was accomplished */
+  description?: string;
+  /** Thinking elapsed time in seconds (from thinking_done) */
+  thinkingElapsed?: number;
 }
 
 // ─── Component ─────────────────────────────────────────────────
 
-export const TaskSummary: React.FC<{ data: TaskSummaryData; showDiffs?: boolean; terminalWidth?: number }> = ({
+export const TaskSummary: React.FC<{ data: TaskSummaryData; terminalWidth?: number; diffsExpanded?: boolean }> = React.memo(({
   data,
-  showDiffs = false,
   terminalWidth = 80,
+  diffsExpanded = false,
 }) => {
-  const { files, duration, totalTurns } = data;
+  const { files, duration, totalTurns, description, thinkingElapsed } = data;
 
   const totalAdded = files.reduce((sum, f) => sum + (f.diff?.added ?? 0), 0);
   const totalRemoved = files.reduce((sum, f) => sum + (f.diff?.removed ?? 0), 0);
@@ -54,7 +58,7 @@ export const TaskSummary: React.FC<{ data: TaskSummaryData; showDiffs?: boolean;
       {/* Header */}
       <Box marginBottom={1}>
         <Text bold color={CRAY_THEME.primaryLight}>
-          {'🚀 '}Task Complete
+          {'🚀 '}{description || 'Task Complete'}
           {duration ? `  (${duration})` : ''}
         </Text>
       </Box>
@@ -83,8 +87,8 @@ export const TaskSummary: React.FC<{ data: TaskSummaryData; showDiffs?: boolean;
                   <Text color={CRAY_THEME.dimmed} wrap="wrap">{f.detail}</Text>
                 </Box>
               ) : null}
-              {/* Inline diff when expanded — always fully expanded in summary context */}
-              {showDiffs && f.diff && (
+              {/* Inline diff — toggle with 'o' key */}
+              {diffsExpanded && f.diff && (
                 <DiffBlock
                   diff={f.diff}
                   filePath={f.file}
@@ -98,8 +102,8 @@ export const TaskSummary: React.FC<{ data: TaskSummaryData; showDiffs?: boolean;
         </>
       )}
 
-      {/* Summary stats */}
-      {(totalAdded > 0 || totalRemoved > 0 || totalTurns) && (
+      {/* Summary stats — always show at least duration & turns */}
+      {(totalAdded > 0 || totalRemoved > 0 || totalTurns != null || duration || thinkingElapsed != null) && (
         <>
           <Box marginY={1}>
             <Text dimColor>{HEAVY_HORIZONTAL.repeat(Math.min(40, Math.max(10, terminalWidth - 6)))}</Text>
@@ -109,11 +113,13 @@ export const TaskSummary: React.FC<{ data: TaskSummaryData; showDiffs?: boolean;
               {'📊 '}Summary
             </Text>
           </Box>
-          <Box marginLeft={1}>
-            <Text color={CRAY_THEME.text}>
-              {files.length} file{files.length !== 1 ? 's' : ''} modified
-            </Text>
-          </Box>
+          {files.length > 0 && (
+            <Box marginLeft={1}>
+              <Text color={CRAY_THEME.text}>
+                {files.length} file{files.length !== 1 ? 's' : ''} modified
+              </Text>
+            </Box>
+          )}
           {totalAdded > 0 && (
             <Box marginLeft={1}>
               <Text color={CRAY_THEME.success}>
@@ -135,8 +141,24 @@ export const TaskSummary: React.FC<{ data: TaskSummaryData; showDiffs?: boolean;
               </Text>
             </Box>
           )}
+          {thinkingElapsed != null && thinkingElapsed > 0 && (
+            <Box marginLeft={1}>
+              <Text dimColor>
+                Thought for {thinkingElapsed >= 60
+                  ? `${Math.floor(thinkingElapsed / 60)}m ${Math.round(thinkingElapsed % 60)}s`
+                  : `${thinkingElapsed.toFixed(1)}s`}
+              </Text>
+            </Box>
+          )}
+          {duration && (
+            <Box marginLeft={1}>
+              <Text dimColor>
+                Duration: {duration}
+              </Text>
+            </Box>
+          )}
         </>
       )}
     </Box>
   );
-};
+});

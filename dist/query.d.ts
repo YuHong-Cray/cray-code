@@ -1,21 +1,20 @@
 /**
- * query.ts — Core query loop for Cray Code (async generator pattern).
+ * query.ts — Unified streaming query engine for Cray Code.
  *
- * Mirrors Claude Code's React pattern: `async function* query()` yields
- * typed QueryEvents that the React/Ink REPL consumes via for-await and
- * dispatches to React state updates.
+ * The single query() async generator replaces both the old non-streaming
+ * query.ts and the streaming queryStream.ts. Every API call uses streaming;
+ * the generator yields fine-grained QueryEvents that the REPL consumes
+ * via for-await and dispatches through handleMessageFromStream().
  *
- * Supports Anthropic, OpenAI, Ollama, OpenRouter, DeepSeek, and custom providers.
+ * Claude Code pattern: query.ts is the core turn loop that calls the API,
+ * executes tools, and yields events.
  */
-import type { ToolUseContext, ToolDef } from './Tool.js';
+import type { ToolUseContext } from './Tool.js';
 import type { ContentBlock } from './types/message.js';
 import type { QueryEvent } from './types/events.js';
 export interface QueryInput {
     prompt: string;
-    /**
-     * Full user content (text + image blocks, etc.).
-     * When set, replaces `prompt` as the user's message content.
-     */
+    /** Full user content (text + image blocks, etc.). Overrides prompt. */
     userContent?: string | ContentBlock[];
     context: ToolUseContext;
     systemPrompt?: string;
@@ -23,15 +22,27 @@ export interface QueryInput {
     allowedTools?: string[];
     isSubAgent?: boolean;
     maxTurns?: number;
+    /** When true, uses accumulated (non-generator) streaming for simpler callers */
+    accumulated?: boolean;
 }
+export declare function setPermissionResolver(fn: (toolName: string, message: string) => Promise<'allow' | 'deny' | 'allowAll'>): void;
 /**
- * Main query async generator — yields events as the agent loop runs.
+ * Core query async generator — yields events as the agent loop runs.
  *
  * Usage:
  *   for await (const event of query({ prompt, context })) {
- *     // update React state per event type
+ *     handleMessageFromStream(event, callbacks);
  *   }
  */
 export declare function query(input: QueryInput): AsyncGenerator<QueryEvent, void, unknown>;
-export declare function buildSystemPrompt(context: ToolUseContext, customSystemPrompt?: string, isSubAgent?: boolean, toolPool?: ToolDef<any, any>[]): Promise<string>;
+export declare function historyToConversation(history: Array<{
+    role: string;
+    content: any;
+    id?: string;
+    timestamp?: number;
+    model?: string;
+}>, newPrompt: string | ContentBlock[]): Array<{
+    role: string;
+    content: any;
+}>;
 //# sourceMappingURL=query.d.ts.map

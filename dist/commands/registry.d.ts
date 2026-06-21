@@ -20,11 +20,23 @@ export interface CommandContext {
     cwd: string;
     settings: Record<string, unknown>;
     logDebug(msg: string): void;
+    /** Reference to the query loop's active message list (for /clear, /resume) */
+    _toolContext?: {
+        messages: Array<{
+            role: string;
+            content: any;
+            id?: string;
+            timestamp?: number;
+            model?: string;
+        }>;
+    };
 }
 export interface CommandResult {
     success: boolean;
     message: string;
     data?: unknown;
+    /** Action hint for the REPL to perform (clear, resume, etc.) */
+    action?: 'clear' | 'resume' | 'reload';
 }
 export declare function registerCommand(cmd: Command): void;
 export declare function getCommand(name: string): Command | undefined;

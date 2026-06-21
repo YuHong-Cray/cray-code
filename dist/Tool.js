@@ -30,8 +30,17 @@ export function buildTool(overrides) {
         userFacingName(_input) {
             return overrides.name;
         },
+        isTransparentWrapper() {
+            return false;
+        },
+        isSearchOrReadCommand() {
+            return { isSearch: false, isRead: false };
+        },
         async checkPermissions() {
             return { behavior: 'allow' };
+        },
+        getToolUseSummary(input) {
+            return overrides.name;
         },
         mapToolResultToContentBlocks(result, toolUseId) {
             const content = result.content ?? JSON.stringify(result.data, null, 2);
@@ -45,14 +54,17 @@ export function buildTool(overrides) {
             ];
         },
         renderToolUseMessage(input) {
-            return `${overrides.name}(${JSON.stringify(input)})`;
+            return overrides.name;
         },
-        renderToolResultMessage(_input, result) {
+        renderToolResultMessage(result) {
             if (result.isError)
                 return `Error: ${result.content}`;
             if (result.truncated)
                 return `${result.content}\n... [truncated]`;
             return result.content ?? 'Done.';
+        },
+        renderToolUseTag() {
+            return null;
         },
     };
     return { ...defaults, ...overrides };

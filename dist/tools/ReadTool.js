@@ -7,6 +7,7 @@ import { readFile } from 'fs/promises';
 import { statSync, existsSync } from 'fs';
 import * as path from 'path';
 import { buildTool } from '../Tool.js';
+import { getFileCache, setFileCache } from '../services/fileCache.js';
 export const READ_TOOL_NAME = 'read';
 const inputSchema = z.object({
     file_path: z.string().describe('The absolute path to the file to read'),
@@ -43,6 +44,14 @@ export const ReadTool = buildTool({
         return { behavior: 'passthrough' };
     },
     async call(input, context) {
+        if (!input.file_path) {
+            return {
+                data: '',
+                content: 'Error: file_path is required. Please provide the absolute path to the file you want to read.',
+                isError: true,
+                title: 'Read Error',
+            };
+        }
         const filePath = path.resolve(input.file_path);
         try {
             if (!existsSync(filePath)) {
@@ -157,8 +166,13 @@ export const ReadTool = buildTool({
                     title: `Read Binary: ${path.basename(filePath)}`,
                 };
             }
-            // Read text file
-            const content = await readFile(filePath, 'utf-8');
+            // Read text file (with cache)
+            const mtimeMs = stats.mtimeMs;
+            let content = getFileCache(filePath, mtimeMs);
+            if (content === null) {
+                content = await readFile(filePath, 'utf-8');
+                setFileCache(filePath, content, mtimeMs);
+            }
             const lines = content.split('\n');
             const startLine = (input.offset ?? 0);
             const endLine = input.limit ? startLine + input.limit : Math.min(startLine + MAX_LINES, lines.length);
@@ -193,10 +207,20 @@ export const ReadTool = buildTool({
     renderToolUseMessage(input) {
         return `Reading ${path.basename(input.file_path)}...`;
     },
-    renderToolResultMessage(input, result) {
+    renderToolResultMessage(result) {
         if (result.isError)
             return `Read failed: ${result.content?.slice(0, 200)}`;
         return result.content ?? '';
+    },
+    isSearchOrReadCommand(_input) {
+        return { isSearch: false, isRead: true };
+    },
+    async prompt() {
+        return [
+            '- ReadTool: Reads a file from the local filesystem. Supports text files, images (PNG/JPG/GIF/WebP),',
+            '  PDFs, and Jupyter notebooks (.ipynb). Use `offset` and `limit` for large files (default 2000 lines).',
+            '  ALWAYS read a file before editing it. Read images to inspect them visually.',
+        ].join('\n');
     },
 });
 //# sourceMappingURL=ReadTool.js.map

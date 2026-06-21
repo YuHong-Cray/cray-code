@@ -4,7 +4,8 @@
  */
 import { z } from 'zod';
 import { glob } from 'glob';
-import { readFile } from 'fs/promises';
+import { createReadStream } from 'fs';
+import { createInterface } from 'readline';
 import * as path from 'path';
 import { buildTool } from '../Tool.js';
 export const GREP_TOOL_NAME = 'grep';
@@ -94,6 +95,16 @@ export const GrepTool = buildTool({
             };
         }
     },
+    isSearchOrReadCommand(_input) {
+        return { isSearch: true, isRead: false };
+    },
+    async prompt() {
+        return [
+            '- GrepTool: Content search built on ripgrep. Use full regex syntax.',
+            '  Prefer GrepTool over bash grep/rg. Supports file type filtering, multiline mode,',
+            '  and context lines (-A/-B/-C). Use for finding code patterns across files.',
+        ].join('\n');
+    },
 });
 async function grepParallel(files, regex, baseDir, input) {
     const results = [];
@@ -117,20 +128,29 @@ async function grepParallel(files, regex, baseDir, input) {
 }
 async function grepOneFile(file, regex, baseDir, input) {
     try {
-        const content = await readFile(file, 'utf-8');
-        const lines = content.split('\n');
         const relPath = path.relative(baseDir, file);
         const matches = [];
-        for (let i = 0; i < lines.length; i++) {
-            if (matches.length >= input.max_results)
+        const maxMatchLen = input.output_mode === 'content' ? input.max_results : 1;
+        // Use streaming line-by-line read for all modes.
+        // For files_with_matches: stops at first match → minimal I/O for large files.
+        // For content/count: reads all lines but avoids loading giant files fully into memory.
+        const rl = createInterface({
+            input: createReadStream(file, { encoding: 'utf-8', highWaterMark: 65536 }),
+            crlfDelay: Infinity,
+        });
+        let lineNo = 0;
+        for await (const line of rl) {
+            lineNo++;
+            if (matches.length >= maxMatchLen)
                 break;
-            const m = lines[i].match(regex);
+            const m = line.match(regex);
             if (m) {
-                matches.push({ line: i + 1, content: lines[i].trim() });
+                matches.push({ line: lineNo, content: line.trim() });
                 if (input.output_mode === 'files_with_matches')
                     break;
             }
         }
+        rl.close();
         return { file: relPath, matchCount: matches.length, matches };
     }
     catch {

@@ -2,5 +2,29 @@ node_modules/
 *.tgz
 __pycache__/
 *.pyc
-.cray/settings.json
+*.pyo
+*.egg-info/
+dist/**.js.map
+
+# Cray Code local data
+.cray/
 .claude/
+
+# Temp files
+$null
+
+# Specific junk files
+claude-code-source-analysis.md
+PUBLISH.md
+flight_game.py
+flight_game_backup.py
+snake_game.py
+tank_game.py
+write_helper.py
+test_flight_game.mjs
+test_write.txt
+requirements.txt
+
+# OS
+.DS_Store
+Thumbs.db

@@ -38,7 +38,7 @@ const TRUNCATE_AFTER_LINES = 200;
 
 // ─── Component ─────────────────────────────────────────────────
 
-export const DiffBlock: React.FC<Props> = ({
+export const DiffBlock: React.FC<Props> = React.memo(({
   diff,
   filePath,
   operation,
@@ -102,7 +102,7 @@ export const DiffBlock: React.FC<Props> = ({
       </Box>
     </Box>
   );
-};
+});
 
 // ─── Render helpers ──────────────────────────────────────────────
 

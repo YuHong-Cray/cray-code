@@ -75,6 +75,14 @@ export const NotebookReadTool = buildTool({
         return { behavior: 'passthrough' };
     },
     async call(input, context) {
+        if (!input.file_path) {
+            return {
+                data: '',
+                content: 'Error: file_path is required. Provide the absolute path to the .ipynb file.',
+                isError: true,
+                title: 'NotebookRead Error',
+            };
+        }
         const filePath = path.resolve(input.file_path);
         try {
             if (!existsSync(filePath)) {

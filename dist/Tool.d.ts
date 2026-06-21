@@ -140,6 +140,8 @@ export interface ToolResultRender {
  * Type parameters:
  * - Input: Zod schema type for the tool's input
  * - Output: The type of data the tool returns
+ *
+ * Matches Claude Code's Tool<Input, Output, Progress> pattern.
  */
 export interface ToolDef<Input extends z.ZodTypeAny, Output = unknown> {
     /** Unique tool name (e.g., 'read', 'bash', 'agent') */
@@ -156,10 +158,19 @@ export interface ToolDef<Input extends z.ZodTypeAny, Output = unknown> {
     outputSchema?: z.ZodTypeAny;
     /** Human-readable description */
     description(input: z.infer<Input>): string | Promise<string>;
-    /** System prompt addition describing this tool */
-    prompt?(): string | Promise<string>;
-    /** User-facing name for display */
-    userFacingName(input: z.infer<Input>): string;
+    /**
+     * System prompt addition describing this tool's usage.
+     * Called during system prompt assembly to inject tool-specific guidance.
+     * Receives tool context for dynamic prompt generation (e.g., available agents).
+     */
+    prompt?(options?: {
+        tools?: ToolDef<any, any>[];
+        getToolPermissionContext?: () => ToolPermissionContext;
+    }): string | Promise<string>;
+    /** User-facing name for display. Accepts undefined for tools that don't need input. */
+    userFacingName(input: Partial<z.infer<Input>> | undefined): string;
+    /** Background color for the user-facing name (e.g., 'error' for destructive) */
+    userFacingNameBackgroundColor?(input: Partial<z.infer<Input>> | undefined): string | undefined;
     /** Is this tool currently enabled? */
     isEnabled?(): boolean;
     /** Is this tool read-only? (no side effects) */
@@ -168,6 +179,20 @@ export interface ToolDef<Input extends z.ZodTypeAny, Output = unknown> {
     isConcurrencySafe?(): boolean;
     /** Is this tool destructive? (triggers extra warning) */
     isDestructive?(input: z.infer<Input>): boolean;
+    /**
+     * Transparent wrappers (e.g. SkillTool) delegate all rendering to their
+     * content. The wrapper itself shows nothing in the tool call UI.
+     */
+    isTransparentWrapper?(): boolean;
+    /**
+     * Returns whether this tool use is a search or read operation that should be
+     * collapsed into a condensed display in the UI (e.g. glob, grep, read, ls).
+     */
+    isSearchOrReadCommand?(input: z.infer<Input>): {
+        isSearch: boolean;
+        isRead: boolean;
+        isList?: boolean;
+    };
     /** Maximum result size in characters before truncation */
     maxResultSizeChars?: number;
     /** Core execution function */
@@ -181,10 +206,14 @@ export interface ToolDef<Input extends z.ZodTypeAny, Output = unknown> {
         result: false;
         message: string;
     }>;
-    /** Render tool use message in UI */
-    renderToolUseMessage?(input: z.infer<Input>, context: ToolUseContext): string;
+    /** Render tool use message in UI (one-liner for display) */
+    renderToolUseMessage?(input: Partial<z.infer<Input>>): string;
     /** Render tool result in UI */
-    renderToolResultMessage?(input: z.infer<Input>, result: ToolResult<Output>, context: ToolUseContext): string;
+    renderToolResultMessage?(result: ToolResult<Output>): string;
+    /** Optional tag displayed after the tool use message (e.g., timeout, model info) */
+    renderToolUseTag?(input: Partial<z.infer<Input>>): string | null;
+    /** Compact summary of this tool use for collapsed views */
+    getToolUseSummary?(input: Partial<z.infer<Input>> | undefined): string | null;
     /** Format result for the LLM as content blocks */
     mapToolResultToContentBlocks?(result: ToolResult<Output>, toolUseId: string): ToolResultContent[];
     /** MCP info for tools proxied through MCP */

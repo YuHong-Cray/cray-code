@@ -14,7 +14,7 @@ import { jsxs as _jsxs, jsx as _jsx, Fragment as _Fragment } from "react/jsx-run
  * Collapsible: auto-expand if <20 lines, collapsed otherwise.
  * Color-coded: green for added, red for removed.
  */
-import { useState } from 'react';
+import React, { useState } from 'react';
 import { Text, Box } from 'ink';
 import { CRAY_THEME } from '../branding/theme.js';
 import { MESSAGE_RESPONSE_PREFIX } from '../constants/figures.js';
@@ -22,7 +22,7 @@ import { MESSAGE_RESPONSE_PREFIX } from '../constants/figures.js';
 const AUTO_EXPAND_MAX_LINES = 20;
 const TRUNCATE_AFTER_LINES = 200;
 // ─── Component ─────────────────────────────────────────────────
-export const DiffBlock = ({ diff, filePath, operation, terminalWidth = 80, expanded: controlledExpanded, }) => {
+export const DiffBlock = React.memo(({ diff, filePath, operation, terminalWidth = 80, expanded: controlledExpanded, }) => {
     const totalDiffLines = diff.hunks.reduce((sum, h) => sum + h.lines.length, 0);
     const shouldAutoExpand = totalDiffLines <= AUTO_EXPAND_MAX_LINES;
     // Use controlled prop if provided, otherwise internal state
@@ -39,7 +39,7 @@ export const DiffBlock = ({ diff, filePath, operation, terminalWidth = 80, expan
         : operation === 'edit' ? 'Edit'
             : operation === 'overwrite' ? 'Overwrite' : operation;
     return (_jsxs(Box, { flexDirection: "column", marginLeft: 2, marginBottom: 1, children: [_jsx(Box, { children: _jsxs(Text, { dimColor: true, italic: true, children: [MESSAGE_RESPONSE_PREFIX, "  ", filePath, " \u2014 ", stats] }) }), _jsx(Box, { children: _jsxs(Text, { dimColor: true, children: [MESSAGE_RESPONSE_PREFIX, '─'.repeat(Math.max(2, sepWidth - opLabel.length - 4)), " ", opLabel] }) }), _jsx(Box, { marginLeft: 2, children: _jsx(Text, { bold: true, color: CRAY_THEME.text, children: filePath }) }), _jsx(Box, { marginLeft: 2, children: _jsx(Text, { dimColor: true, children: '╌'.repeat(sepWidth) }) }), _jsx(Box, { flexDirection: "column", children: renderDiffLines(diff, TRUNCATE_AFTER_LINES, totalDiffLines) })] }));
-};
+});
 // ─── Render helpers ──────────────────────────────────────────────
 function renderDiffLines(diff, maxLines, totalLines) {
     let linesRendered = 0;

@@ -174,6 +174,7 @@ export async function* queryStream(
   let compacted = false;
   let prevPlanMode = false; // track plan mode transitions
   let lowOutputStreak = 0; // consecutive turns with tiny output (diminishing returns)
+  let thinkingStartMs = 0; // wall-clock time when thinking started (for accurate elapsed)
 
   /**
    * Apply plan mode restrictions and inject directive on activation.
@@ -250,6 +251,9 @@ export async function* queryStream(
     // Re-apply plan mode restrictions per turn (plan mode can change via contextModifier)
     enforcePlanMode();
 
+    // Track thinking wall-clock start for accurate elapsed display
+    thinkingStartMs = Date.now();
+
     // ── Call API with retry ─────────────────────────────────────
     let resp: {
       text: string | null;
@@ -311,7 +315,11 @@ export async function* queryStream(
     }
 
     if (resp.thinking) {
-      yield { type: 'thinking_done', fullText: resp.thinking, elapsed: 0, turn: tc } as ThinkingDoneEvent;
+      // Track actual thinking elapsed time from start of turn to the time
+      // thinking_done is yielded (this is a rough wall-clock estimate, but
+      // far more useful than hardcoding 0 which shows "Thinking 0.0s").
+      const thinkingElapsed = thinkingStartMs > 0 ? (Date.now() - thinkingStartMs) / 1000 : 0;
+      yield { type: 'thinking_done', fullText: resp.thinking, elapsed: thinkingElapsed, turn: tc } as ThinkingDoneEvent;
     }
 
     // ── No tool calls → text response ────────────────────

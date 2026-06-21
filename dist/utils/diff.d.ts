@@ -37,4 +37,22 @@ export declare function generateDiff(oldStr: string, newStr: string, contextLine
  * Create a diff result from a write operation (all new content).
  */
 export declare function writeDiff(content: string): DiffResult;
+/**
+ * Parse a git unified diff output string into a map of file path → DiffResult.
+ * Supports modified files, new files, and deleted files with multiple hunks each.
+ */
+export declare function parseGitDiffOutput(gitDiffOutput: string): Map<string, DiffResult>;
+/**
+ * Run `git diff` in the given working directory and return a map of
+ * changed files → DiffResult. Captures both unstaged and staged changes.
+ *
+ * Thread-safe in the sense that it does not mutate any shared state;
+ * each call runs independent git processes.
+ *
+ * Returns an empty map if:
+ *  - `cwd` is not a git repository
+ *  - git is not installed or unavailable
+ *  - there are no uncommitted changes
+ */
+export declare function getGitDiffMap(cwd: string): Map<string, DiffResult>;
 //# sourceMappingURL=diff.d.ts.map

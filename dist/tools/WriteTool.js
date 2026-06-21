@@ -6,6 +6,7 @@ import { writeFile } from 'fs/promises';
 import { existsSync, mkdirSync } from 'fs';
 import * as path from 'path';
 import { buildTool } from '../Tool.js';
+import { invalidateFileCache } from '../services/fileCache.js';
 export const WRITE_TOOL_NAME = 'write';
 const inputSchema = z.object({
     file_path: z.string().describe('The absolute path to write to'),
@@ -87,6 +88,7 @@ export const WriteTool = buildTool({
             }
             const existed = existsSync(filePath);
             await writeFile(filePath, input.content, 'utf-8');
+            invalidateFileCache(filePath);
             const lines = input.content.split('\n').length;
             const size = Buffer.byteLength(input.content, 'utf-8');
             const msg = existed

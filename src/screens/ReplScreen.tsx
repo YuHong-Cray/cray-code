@@ -39,6 +39,7 @@ import { CRAY_VERSION, WELCOME_MESSAGE } from '../branding/logo.js';
 import { BLACK_CIRCLE, THEREFORE } from '../constants/figures.js';
 import { CRAY_THEME } from '../branding/theme.js';
 import { getAllCommands } from '../commands/registry.js';
+import { modeSymbol, modeLabel, nextPermissionMode } from '../types/permission.js';
 import type { PermissionMode } from '../types/permission.js';
 import { isBtwInput, extractBtwQuestion, runSideQuestion } from '../utils/sideQuestion.js';
 import type { CacheSafeParams } from '../utils/forkedAgent.js';
@@ -48,6 +49,7 @@ import type { QueryEvent, DoneEvent } from '../types/events.js';
 import { PluginManager } from '../components/PluginManager.js';
 import { TrustDialog, isDirectoryTrusted, trustDirectory } from '../components/TrustDialog.js';
 import { recordMessages, getCurrentSessionId, flushSessionStorageSync, saveLastSessionSync } from '../services/sessionStorage.js';
+import { openFileDialog } from '../utils/fileDialog.js';
 import { generateDiff, writeDiff } from '../utils/diff.js';
 import type { DiffResult } from '../utils/diff.js';
 
@@ -117,6 +119,7 @@ interface InputAreaProps {
   setAskState: (v: null) => void;
   onToggleTools: () => void;
   onToggleThinking: () => void;
+  onTogglePermission: () => void;
   onForceExit: () => void;
   /** Attached files pending send */
   attachments: Attachment[];
@@ -124,6 +127,8 @@ interface InputAreaProps {
   onAttach: (path: string) => void;
   /** Remove an attachment by index */
   onRemoveAttachment: (index: number) => void;
+  /** Current permission mode for display */
+  permissionMode: PermissionMode;
   /** History navigation */
   history: string[];
   histIdx: number;
@@ -132,7 +137,7 @@ interface InputAreaProps {
   setDraftBeforeNav: (draft: string) => void;
 }
 
-const InputArea: React.FC<InputAreaProps> = ({ loadingRef, askStateRef, onEnter, onEscape, onCancel, onSideQuestion, setAskState, onToggleTools, onToggleThinking, onForceExit, attachments, onAttach, onRemoveAttachment, history, histIdx, draftBeforeNav, setHistIdx, setDraftBeforeNav }) => {
+const InputArea: React.FC<InputAreaProps> = ({ loadingRef, askStateRef, onEnter, onEscape, onCancel, onSideQuestion, setAskState, onToggleTools, onToggleThinking, onTogglePermission, onForceExit, attachments, onAttach, onRemoveAttachment, permissionMode, history, histIdx, draftBeforeNav, setHistIdx, setDraftBeforeNav }) => {
   const cmds = useRef(getAllCommands());
   const inputWidth = useTerminalWidth() - 2; // Account for root padding
 
@@ -140,6 +145,9 @@ const InputArea: React.FC<InputAreaProps> = ({ loadingRef, askStateRef, onEnter,
   const stateRef = useRef({ val: '', cursor: 0 });
   const [, forceRender] = useState(0);
   const { val, cursor } = stateRef.current;
+
+
+
 
   // ─── Debounced suggestions: only recompute 100ms after typing stops ──
   const [suggestions, setSuggestions] = useState<string[]>([]);
@@ -175,7 +183,7 @@ const InputArea: React.FC<InputAreaProps> = ({ loadingRef, askStateRef, onEnter,
     const loading = loadingRef.current;
     const s = stateRef.current; // always the latest
 
-    // Escape
+    // Escape — clear input or cancel
     if (key.escape) {
       if (suggestions.length > 0) { s.val = ''; s.cursor = 0; forceRender(n => n + 1); return; }
       if (s.val) { s.val = ''; s.cursor = 0; forceRender(n => n + 1); return; }
@@ -321,6 +329,10 @@ const InputArea: React.FC<InputAreaProps> = ({ loadingRef, askStateRef, onEnter,
     if (input === 'e' && !loading && s.val === '') { onToggleTools(); return; }
     // Toggle thinking blocks
     if (input === 'o' && !loading && s.val === '') { onToggleThinking(); return; }
+    // Open file dialog (press + with empty input)
+    if (input === '+' && !loading && s.val === '') { try { const p = openFileDialog('all'); if (p) onAttach(p); } catch {} return; }
+    // Cycle permission mode (press s with empty input)
+    if ((input === 's' || input === 'S') && !loading && s.val === '') { onTogglePermission(); return; }
 
     // Normal text input — insert at cursor position (into ref, always latest)
     if (input && !key.ctrl && !key.meta) {
@@ -389,18 +401,25 @@ const InputArea: React.FC<InputAreaProps> = ({ loadingRef, askStateRef, onEnter,
       {/* ─── Input prompt separator ─── */}
       <Box><Text dimColor>{"─".repeat(Math.max(4, inputWidth))}</Text></Box>
       <Box>
-        <Text color="#6C5CE7" bold>Cray&gt; </Text>
-        {val.length === 0 && attachments.length === 0 ? (
-          <Text color="#636E72" dimColor>Type a message… (Ctrl+E to exit)</Text>
-        ) : (
-          <>
-            <Text>{val.slice(0, cursor)}</Text>
-            <Text inverse>{val[cursor] || ' '}</Text>
-            <Text>{val.slice(cursor + 1)}</Text>
-          </>
-        )}
+        <Box flexGrow={1}>
+          <Text color="#6C5CE7" bold>Cray&gt; </Text>
+          {val.length === 0 && attachments.length === 0 ? (
+            <Text color="#636E72" dimColor>Type a message… (Ctrl+E to exit)</Text>
+          ) : (
+            <>
+              <Text>{val.slice(0, cursor)}</Text>
+              <Text inverse>{val[cursor] || ' '}</Text>
+              <Text>{val.slice(cursor + 1)}</Text>
+            </>
+          )}
+        </Box>
+        <Text dimColor>  {modeSymbol(permissionMode)} {modeLabel(permissionMode)} [S]</Text>
       </Box>
       <Box><Text dimColor>{"─".repeat(Math.max(4, inputWidth))}</Text></Box>
+      {/* ─── Status bar: action keys & permission mode ─── */}
+      <Box marginTop={0}>
+        <Text dimColor>  [+] </Text>
+      </Box>
     </Box>
   );
 };
@@ -513,7 +532,7 @@ const ReplScreen: React.FC<ReplScreenProps> = ({ cray, initialPrompt }) => {
     const active = loading || verifying || cancelling;
     if (!active) { idleRef.current = true; setSpinnerTick(0); return; }
     idleRef.current = false;
-    const iv = setInterval(() => { setSpinnerTick(t => t + 1); tickSpinner(); }, 250);
+    const iv = setInterval(() => { setSpinnerTick(t => t + 1); tickSpinner(); }, 100);
     return () => clearInterval(iv);
   }, [loading, verifying, cancelling]);
 
@@ -549,6 +568,22 @@ const ReplScreen: React.FC<ReplScreenProps> = ({ cray, initialPrompt }) => {
     setTrustChecking(false);
   }, [cwd]);
 
+  // ─── Auto-resume last session on startup ──────────────────────
+  // cray.initialize() has already loaded last-session messages into
+  // toolContext.messages.  Pull them into the React display state so
+  // the user sees their previous conversation.
+  useEffect(() => {
+    try {
+      const ctx = (cray as any).toolContext;
+      if (ctx?.messages?.length) {
+        setShowWelcome(false);
+        setMessages(ctx.messages);
+      }
+    } catch {
+      // Best-effort
+    }
+  }, [cray]);
+
   // ─── Plugin manager overlay ────────────────────────────────────
   const [showPluginManager, setShowPluginManager] = useState(false);
 
@@ -570,7 +605,7 @@ const ReplScreen: React.FC<ReplScreenProps> = ({ cray, initialPrompt }) => {
   const [toolProgresses, setToolProgresses] = useState<Map<string, ToolProgress>>(new Map());
   // Task summary — accumulated across tool calls, shown after done
   type FileEdit = { file: string; tool: string; detail: string };
-  const [taskSummary, setTaskSummary] = useState<{ files: SummaryFile[]; description: string; duration?: string; totalTurns?: number } | null>(null);
+  const [taskSummary, setTaskSummary] = useState<{ files: SummaryFile[]; description: string; duration?: string; totalTurns?: number; thinkingElapsed?: number } | null>(null);
   const taskSummaryRef = useRef(taskSummary);
   useEffect(() => { taskSummaryRef.current = taskSummary; }, [taskSummary]);
   /** Previous task summary, folded into a collapsed line during the next query */
@@ -583,6 +618,7 @@ const ReplScreen: React.FC<ReplScreenProps> = ({ cray, initialPrompt }) => {
   const touchedFilesRef = useRef<Map<string, FileEdit>>(new Map());
   const thinkingStartRef = useRef<number>(0); // Track when thinking started (ms)
   const thinkingElapsedRef = useRef<number>(0); // Total elapsed (ms) from thinking_done
+  const lastThinkingUpdateRef = useRef<number>(0); // Throttle for live thinking updates
   const { exit } = useApp();
 
   const handleCancel = useCallback(() => {
@@ -687,14 +723,24 @@ const ReplScreen: React.FC<ReplScreenProps> = ({ cray, initialPrompt }) => {
         blocks.push({ type: 'text', text: userInput });
       }
       for (const att of currentAtts) {
+        const ext = att.path.split('.').pop()?.toLowerCase() ?? '';
+        if (IMAGE_EXT_MAP[ext]) {
+          try {
+            const img = readImageAsBase64(att.path);
+            blocks.push({ type: 'text', text: `Image file: ${att.path}` });
+            blocks.push({
+              type: 'image',
+              source: { type: 'base64', media_type: img.mediaType, data: img.data },
+            } as ContentBlock);
+            continue;
+          } catch { /* fall through to text */ }
+        }
+        // Non-image file: read as text attachment with full path
         try {
-          const img = readImageAsBase64(att.path);
-          blocks.push({
-            type: 'image',
-            source: { type: 'base64', media_type: img.mediaType, data: img.data },
-          } as ContentBlock);
+          const content = readFileSync(att.path, 'utf-8');
+          blocks.push({ type: 'text', text: `\n--- File: ${att.path} ---\n${content}\n--- End ${att.displayName} ---\n` });
         } catch {
-          blocks.push({ type: 'text', text: `\n[Image failed to load: ${att.displayName}]` });
+          blocks.push({ type: 'text', text: `\n[Failed to load: ${att.path}]` });
         }
       }
       userContent = blocks;
@@ -715,9 +761,12 @@ const ReplScreen: React.FC<ReplScreenProps> = ({ cray, initialPrompt }) => {
 
     const ctx = (cray as any).toolContext;
     if (!ctx) { setError('Context not initialized'); setLoading(false); return; }
-    // Set context.messages to previous history (excluding the current userMsg,
-    // which historyToConversation will append as the prompt/userContent).
-    ctx.messages = messagesRef.current.slice(0, -1);
+    // historyToConversation in queryStream builds the conversation from
+    // ctx.messages + the user prompt. Don't reset ctx.messages here —
+    // it was accumulated correctly by prior done handlers including all
+    // tool_use/tool_result pairs. Resetting from messagesRef.current
+    // and slicing the last message would orphan the last tool_result,
+    // causing 'insufficient tool messages' API 400 errors.
     ctx.permissionContext.mode = permissionMode;
 
     const ac = new AbortController();
@@ -757,6 +806,25 @@ const ReplScreen: React.FC<ReplScreenProps> = ({ cray, initialPrompt }) => {
               _thinkingStart: thinkingStartRef.current,
             }];
           });
+        } else if (thinkingStarted) {
+          // Throttled update every 250ms for live elapsed time and token count
+          const now = Date.now();
+          if (!lastThinkingUpdateRef.current) lastThinkingUpdateRef.current = now;
+          if (now - lastThinkingUpdateRef.current >= 250) {
+            lastThinkingUpdateRef.current = now;
+            const thinkingId = `thinking-${_turn}`;
+            setMessages((prevMsgs) =>
+              prevMsgs.map((m) => {
+                if (m.id === thinkingId) {
+                  return {
+                    ...m,
+                    content: [{ type: 'thinking' as const, thinking: thinkingAccum, signature: '' }],
+                  } as const as any;
+                }
+                return m;
+              })
+            );
+          }
         }
       },
       onText(text, _turn) {
@@ -823,7 +891,9 @@ const ReplScreen: React.FC<ReplScreenProps> = ({ cray, initialPrompt }) => {
         // ── Store tool input in ref (fresh data, no stale closure) ──
         toolInputsRef.current.set(event.toolId, { ...event.input });
 
-        // Track files touched by write/edit tools for the summary
+        // Track files touched by write/edit tools for the summary.
+        // Skip entries with empty old_string (edit tool) — they would fail
+        // at execution time and produce misleading "Edit "" → "" in the summary.
         const fileChangingTools = ['write', 'edit', 'create', 'modify', 'replace'];
         if (fileChangingTools.includes(event.toolName)) {
           const fp = event.input?.file_path || event.input?.notebook_path;
@@ -835,14 +905,19 @@ const ReplScreen: React.FC<ReplScreenProps> = ({ cray, initialPrompt }) => {
             if (event.toolName === 'edit') {
               const old = String(event.input?.old_string ?? '').slice(0, 40);
               const nw = String(event.input?.new_string ?? '').slice(0, 40);
-              detail = `Edit "${old}" → "${nw}"`;
+              // Skip edit tracking when old_string is empty — would fail anyway
+              if (old) {
+                detail = `Edit "${old}" → "${nw}"`;
+              }
             } else if (event.toolName === 'write' || event.toolName === 'create') {
               const lines = String(event.input?.content ?? '').split('\n').length;
               detail = `Write ${lines} lines`;
             }
-            // Store file info with the toolId so we can match diffs later
-            touchedFilesRef.current.set(fp, { file: short, tool: event.toolName, detail });
-            fileToolIdRef.current.set(fp, event.toolId);
+            if (detail) {
+              // Store file info with the toolId so we can match diffs later
+              touchedFilesRef.current.set(fp, { file: short, tool: event.toolName, detail });
+              fileToolIdRef.current.set(fp, event.toolId);
+            }
           }
         }
         break;
@@ -945,11 +1020,11 @@ const ReplScreen: React.FC<ReplScreenProps> = ({ cray, initialPrompt }) => {
         // ── Build task summary from touched files ──
         const touched = touchedFilesRef.current;
         const diffCache = diffCacheRef.current;
-        if (touched.size > 0) {
-          const files: SummaryFile[] = [];
-          let totalAdded = 0;
-          let totalRemoved = 0;
+        const files: SummaryFile[] = [];
+        let totalAdded = 0;
+        let totalRemoved = 0;
 
+        if (touched.size > 0) {
           for (const [fp, ft] of touched) {
             // Look up the matching diff via toolId
             const toolId = fileToolIdRef.current.get(fp);
@@ -960,37 +1035,45 @@ const ReplScreen: React.FC<ReplScreenProps> = ({ cray, initialPrompt }) => {
             }
             files.push({ ...ft, diff: fileDiff });
           }
-
-          // Compute duration
-          let durationStr: string | undefined;
-          const doneEvent = event as unknown as DoneEvent;
-          if (doneEvent.elapsedMs != null) {
-            const totalSec = Math.round(doneEvent.elapsedMs / 1000);
-            if (totalSec >= 60) {
-              const m = Math.floor(totalSec / 60);
-              const s = totalSec % 60;
-              durationStr = `${m}m ${s}s`;
-            } else {
-              durationStr = `${totalSec}s`;
-            }
-          } else if (executionStartRef.current > 0) {
-            const totalSec = Math.round((Date.now() - executionStartRef.current) / 1000);
-            if (totalSec >= 60) {
-              const m = Math.floor(totalSec / 60);
-              const s = totalSec % 60;
-              durationStr = `${m}m ${s}s`;
-            } else {
-              durationStr = `${totalSec}s`;
-            }
-          }
-
-          setTaskSummary({
-            files,
-            description: `${files.length} file${files.length > 1 ? 's' : ''} modified`,
-            duration: durationStr,
-            totalTurns: (event as any).totalTurns ?? undefined,
-          });
         }
+
+        // Compute duration
+        let durationStr: string | undefined;
+        const doneEvent = event as unknown as DoneEvent;
+        if (doneEvent.elapsedMs != null) {
+          const totalSec = Math.round(doneEvent.elapsedMs / 1000);
+          if (totalSec >= 60) {
+            const m = Math.floor(totalSec / 60);
+            const s = totalSec % 60;
+            durationStr = `${m}m ${s}s`;
+          } else {
+            durationStr = `${totalSec}s`;
+          }
+        } else if (executionStartRef.current > 0) {
+          const totalSec = Math.round((Date.now() - executionStartRef.current) / 1000);
+          if (totalSec >= 60) {
+            const m = Math.floor(totalSec / 60);
+            const s = totalSec % 60;
+            durationStr = `${m}m ${s}s`;
+          } else {
+            durationStr = `${totalSec}s`;
+          }
+        }
+
+        // Compute thinking elapsed for summary
+        // thinkingElapsedRef.current is in seconds from queryStream's thinking_done
+        const thoughtFor = thinkingElapsedRef.current > 0 ? thinkingElapsedRef.current : undefined;
+
+        // Always show a summary (even for non-file tasks like Q&A)
+        setTaskSummary({
+          files,
+          description: files.length > 0
+            ? `${files.length} file${files.length > 1 ? 's' : ''} modified`
+            : 'Analysis complete',
+          duration: durationStr,
+          totalTurns: (event as any).totalTurns ?? undefined,
+          thinkingElapsed: thoughtFor,
+        });
         touchedFilesRef.current = new Map();
 
         // Flush any short streaming text not yet displayed (<200 chars threshold in onText)
@@ -1041,10 +1124,17 @@ const ReplScreen: React.FC<ReplScreenProps> = ({ cray, initialPrompt }) => {
           }
         }
 
-        const sessionId = getCurrentSessionId();
-        if (sessionId && newMsgs.length > 0) {
+        const sid = getCurrentSessionId();
+        if (sid && newMsgs.length > 0) {
           const cwd = (cray as any).toolContext?.cwd ?? process.cwd();
-          recordMessages(cwd, sessionId, newMsgs);
+          recordMessages(cwd, sid, newMsgs);
+        }
+        // Persist last-session pointer so next startup auto-resumes
+        if (sid) {
+          try {
+            const cwd = (cray as any).toolContext?.cwd ?? process.cwd();
+            saveLastSessionSync({ sessionId: sid, cwd, updatedAt: new Date().toISOString() });
+          } catch { /* best-effort */ }
         }
         break;
       }
@@ -1054,63 +1144,6 @@ const ReplScreen: React.FC<ReplScreenProps> = ({ cray, initialPrompt }) => {
     }
   }, [cray]);
 
-  /** Get human-readable tool call display */
-  function getToolDisplayName(name: string, input: any): string {
-    switch (name) {
-      case 'read': {
-        const fp = String(input?.file_path ?? '');
-        return fp.split(/[/\\\\]/).pop() || 'file';
-      }
-      case 'write': {
-        const fp = String(input?.file_path ?? '');
-        return fp.split(/[/\\\\]/).pop() || 'file';
-      }
-      case 'edit': {
-        const fp = String(input?.file_path ?? '');
-        const fn = fp.split(/[/\\\\]/).pop() || 'file';
-        const old = String(input?.old_string ?? '').replace(/\n/g, ' ').slice(0, 30);
-        return old ? `${fn}: "${old}"` : fn;
-      }
-      case 'bash': {
-        let cmd = String(input?.command ?? '').replace(/\n/g, '; ');
-        cmd = cmd.replace(/^powershell\s+-Command\s+"/, '').replace(/"$/, '');
-        cmd = cmd.replace(/^cmd\s+\/c\s+/, '');
-        // Strip cd prefix (auto-injected by the model) for cleaner display
-        cmd = cmd.replace(/^cd\s+"[^"]*"\s*&&\s*/, '');
-        cmd = cmd.replace(/^cd\s+'[^']*'\s*&&\s*/, '');
-        // Hard cap: max 40 chars for display
-        return cmd.slice(0, 40) + (cmd.length > 40 ? '…' : '');
-      }
-      case 'glob': return `${input?.pattern || ''}`;
-      case 'grep': return `"${(input?.pattern || '').slice(0, 40)}"`;
-      case 'web_search': return `"${(input?.query || '').slice(0, 40)}"`;
-      case 'web_fetch': return (input?.url || '').slice(0, 50);
-      case 'agent': return (input?.description || '').slice(0, 50);
-      case 'todo_write':
-      case 'todos': {
-        const count = (input?.todos as any[])?.length ?? 0;
-        return `${count} items`;
-      }
-      case 'ask_user':
-      case 'ask': {
-        const count = (input?.questions as any[])?.length ?? 0;
-        return `${count} questions`;
-      }
-      case 'skill': return input?.skill || 'skill';
-      case 'task': return input?.description?.slice(0, 50) || '';
-      case 'notebook_read': {
-        const fp = String(input?.file_path ?? '');
-        return fp.split(/[/\\\\]/).pop() || 'notebook';
-      }
-      case 'notebook_edit': {
-        const fp = String(input?.notebook_path ?? '');
-        const fn = fp.split(/[/\\\\]/).pop() || 'notebook';
-        const mode = input?.edit_mode === 'delete' ? 'del' : input?.edit_mode === 'insert' ? 'add' : 'edit';
-        return `${fn} (${mode})`;
-      }
-      default: return '';
-    }
-  }
 
   // ─── Enter handler for InputArea ─────────────────────────────────
   const handleEnter = useCallback((val: string) => {
@@ -1188,6 +1221,17 @@ const ReplScreen: React.FC<ReplScreenProps> = ({ cray, initialPrompt }) => {
 
   // ─── Render ──────────────────────────────────────────────────────
 
+  // Stable arrays for Static and dynamic sections — prevents Ink reconciler
+  // from re-rendering all Static children on every keystroke.
+  const staticItemKeys = useMemo(
+    () => ['cray-logo-header', ...messages.filter(m => !m.id.startsWith('thinking-')).map(m => m.id)],
+    [messages],
+  );
+  const thinkingMsgs = useMemo(
+    () => messages.filter(m => m.id.startsWith('thinking-')),
+    [messages],
+  );
+
   // ─── Trust guard: render ONLY the dialog until confirmed ──────
   if (!trustConfirmed) {
     if (trustChecking) {
@@ -1210,7 +1254,8 @@ const ReplScreen: React.FC<ReplScreenProps> = ({ cray, initialPrompt }) => {
   return (
     <Box flexDirection="column" padding={1}>
       {/* ─── STATIC ZONE — everything in Static so order is preserved ─── */}
-      <Static items={['cray-logo-header', ...messages.map(m => m.id)]}>
+      {/* Thinking messages are excluded — they render dynamically below for live updates */}
+      <Static items={staticItemKeys}>
         {(key: string) => {
           if (key === 'cray-logo-header') {
             return (
@@ -1319,8 +1364,15 @@ const ReplScreen: React.FC<ReplScreenProps> = ({ cray, initialPrompt }) => {
         </Box>
       )}
 
-      {/* Persistent diff blocks — shown after each write/edit tool completes */}
-      {diffBlocks.length > 0 && (
+      {/* ─── DYNAMIC THINKING — live thinking with elapsed/token, below tool progress ─── */}
+      {thinkingMsgs.map(msg => (
+        <Box key={msg.id} flexDirection="column" marginBottom={1}>
+          {renderAssistantContent(msg.content, msg, thinkingExpanded)}
+        </Box>
+      ))}
+
+      {/* Persistent diff blocks — shown during execution, hidden after summary replaces them */}
+      {diffBlocks.length > 0 && !(taskSummary && !loading) && (
         <Box flexDirection="column" marginBottom={1}>
           {diffBlocks.map((db) => (
             <DiffBlock
@@ -1359,12 +1411,12 @@ const ReplScreen: React.FC<ReplScreenProps> = ({ cray, initialPrompt }) => {
         </Box>
       )}
 
-      {/* Task summary — shown after completion (using TaskSummary component) */}
+      {/* Task summary — shown after completion with embedded code change diffs */}
       {taskSummary && !loading && (
         <TaskSummary
           data={taskSummary}
-          showDiffs={diffsExpanded}
           terminalWidth={contentWidth}
+          diffsExpanded={diffsExpanded}
         />
       )}
 
@@ -1388,8 +1440,10 @@ const ReplScreen: React.FC<ReplScreenProps> = ({ cray, initialPrompt }) => {
           setThinkingExpanded(p => !p);
           setDiffsExpanded(p => !p);
         }}
+        onTogglePermission={() => setPermissionMode(prev => nextPermissionMode(prev))}
         onSideQuestion={(val) => { push(val); submitSideQuestion(extractBtwQuestion(val) || ''); }}
         onForceExit={handleForceExit}
+        permissionMode={permissionMode}
         history={history}
         histIdx={histIdx}
         draftBeforeNav={draftBeforeNav}
@@ -1409,6 +1463,62 @@ const ReplScreen: React.FC<ReplScreenProps> = ({ cray, initialPrompt }) => {
  *   ∴ Thinking  (o to expand)  (thinking block, collapsed by default)
  *   ● ToolName (args…)          (tool call one-liner)
  */
+/** Get human-readable tool call display label from tool name + input */
+function getToolDisplayName(name: string, input: any): string {
+  switch (name) {
+    case 'read': {
+      const fp = String(input?.file_path ?? '');
+      return fp.split(/[/\\\\]/).pop() || 'file';
+    }
+    case 'write': {
+      const fp = String(input?.file_path ?? '');
+      return fp.split(/[/\\\\]/).pop() || 'file';
+    }
+    case 'edit': {
+      const fp = String(input?.file_path ?? '');
+      const fn = fp.split(/[/\\\\]/).pop() || 'file';
+      const old = String(input?.old_string ?? '').replace(/\n/g, ' ').slice(0, 30);
+      return old ? `${fn}: "${old}"` : fn;
+    }
+    case 'bash': {
+      let cmd = String(input?.command ?? '').replace(/\n/g, '; ');
+      cmd = cmd.replace(/^powershell\s+-Command\s+"/, '').replace(/"$/, '');
+      cmd = cmd.replace(/^cmd\s+\/c\s+/, '');
+      cmd = cmd.replace(/^cd\s+"[^"]*"\s*&&\s*/, '');
+      cmd = cmd.replace(/^cd\s+'[^']*'\s*&&\s*/, '');
+      return cmd.slice(0, 40) + (cmd.length > 40 ? '…' : '');
+    }
+    case 'glob': return `${input?.pattern || ''}`;
+    case 'grep': return `"${(input?.pattern || '').slice(0, 40)}"`;
+    case 'web_search': return `"${(input?.query || '').slice(0, 40)}"`;
+    case 'web_fetch': return (input?.url || '').slice(0, 50);
+    case 'agent': return (input?.description || '').slice(0, 50);
+    case 'todo_write':
+    case 'todos': {
+      const count = (input?.todos as any[])?.length ?? 0;
+      return `${count} items`;
+    }
+    case 'ask_user':
+    case 'ask': {
+      const count = (input?.questions as any[])?.length ?? 0;
+      return `${count} questions`;
+    }
+    case 'skill': return input?.skill || 'skill';
+    case 'task': return input?.description?.slice(0, 50) || '';
+    case 'notebook_read': {
+      const fp = String(input?.file_path ?? '');
+      return fp.split(/[/\\\\]/).pop() || 'notebook';
+    }
+    case 'notebook_edit': {
+      const fp = String(input?.notebook_path ?? '');
+      const fn = fp.split(/[/\\\\]/).pop() || 'notebook';
+      const mode = input?.edit_mode === 'delete' ? 'del' : input?.edit_mode === 'insert' ? 'add' : 'edit';
+      return `${fn} (${mode})`;
+    }
+    default: return '';
+  }
+}
+
 function renderAssistantContent(
   content: any,
   msg: any,
@@ -1476,7 +1586,7 @@ function renderAssistantContent(
 
     if (b.type === 'tool_use') {
       const status = (msg as any)._toolStatus || 'done';
-      const label = (msg as any)._toolLabel || b.name;
+      const label = (msg as any)._toolLabel || getToolDisplayName(b.name, b.input) || b.name;
       nodes.push(
         <ToolCallBlock
           key={`tu-${i}`}

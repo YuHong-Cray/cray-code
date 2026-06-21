@@ -43,7 +43,7 @@ let globalFrame = 0;
 
 // ─── Component ─────────────────────────────────────────────────
 
-export const ToolCallBlock: React.FC<Props> = ({ toolName, input, status, result, label, diff }) => {
+export const ToolCallBlock: React.FC<Props> = React.memo(({ toolName, input, status, result, label, diff }) => {
   const displayLabel = label || getToolLabel(toolName, input);
   const spinnerIdx = globalFrame % SPINNER_FRAMES.length;
 
@@ -99,9 +99,32 @@ export const ToolCallBlock: React.FC<Props> = ({ toolName, input, status, result
           </Text>
         </Box>
       )}
+
+      {/* TodoWrite result — show formatted list when complete */}
+      {result && toolName === 'TodoWrite' && status === 'done' && (
+        <Box marginLeft={4} flexDirection="column">
+          {result.split('\n').map((line, i) => {
+            const isCompleted = line.startsWith('[OK]');
+            const isInProgress = line.startsWith('[>]');
+            return (
+              <Box key={i}>
+                <Text
+                  color={
+                    isCompleted ? CRAY_THEME.success
+                    : isInProgress ? CRAY_THEME.primary
+                    : CRAY_THEME.dimmed
+                  }
+                >
+                  {line}
+                </Text>
+              </Box>
+            );
+          })}
+        </Box>
+      )}
     </Box>
   );
-};
+});
 
 // ─── Tool Label Helper ──────────────────────────────────────────
 
@@ -162,6 +185,7 @@ function getToolLabel(name: string, input: Record<string, unknown>): string {
       const desc = String(input.description ?? '');
       return desc.length > 50 ? desc.slice(0, 47) + '...' : desc;
     }
+    case 'TodoWrite':
     case 'todo_write':
     case 'todos': {
       const c = (input.todos as any[])?.length ?? 0;
@@ -213,6 +237,7 @@ function getToolFacingName(name: string): string {
     case 'agent':
     case 'task':
       return 'Agent';
+    case 'TodoWrite':
     case 'todo_write':
       return 'TodoWrite';
     case 'ask_user':

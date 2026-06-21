@@ -70,14 +70,17 @@ export const SkillTool = buildTool({
     async description(input) {
         return `Execute skill: ${input.skill}`;
     },
-    userFacingName() {
-        return 'Skill';
+    userFacingName(_input) {
+        return '';
     },
     isReadOnly() {
         return false; // Skills can modify state (fork context)
     },
     isConcurrencySafe() {
         return false; // Only one skill should run at a time
+    },
+    isTransparentWrapper() {
+        return true; // Skills inject content, don't show as tool calls
     },
     async call(input, context) {
         const skillName = input.skill.trim().replace(/^\//, '');
@@ -212,6 +215,31 @@ export const SkillTool = buildTool({
     },
     renderToolUseMessage(input) {
         return `Using skill: ${input.skill}`;
+    },
+    async prompt(options) {
+        // List available skills to guide the model
+        const bundled = getBundledSkills();
+        // Try to load disk skills (with best-effort caching)
+        let disk = [];
+        try {
+            const { loadAllSkills } = await import('../skills/loadSkillsDir.js');
+            disk = await loadAllSkills(process.cwd());
+        }
+        catch { /* non-fatal */ }
+        const parts = [
+            '- SkillTool (SKILL): Execute a skill by name. Skills provide specialized capabilities and domain',
+            '  knowledge. When users reference a "slash command" or "/<name>", invoke the matching skill.',
+            '  IMPORTANT: Invoke a matching skill even for a 1% chance it applies. NEVER guess or invent',
+            '  skill names. Available skills:',
+        ];
+        for (const s of bundled) {
+            const when = s.whenToUse ? ` (Use when: ${s.whenToUse})` : '';
+            parts.push(`    /${s.name} — ${s.description}${when}`);
+        }
+        for (const s of disk) {
+            parts.push(`    /${s.name} — ${s.description} [disk]`);
+        }
+        return parts.join('\n');
     },
 });
 //# sourceMappingURL=SkillTool.js.map

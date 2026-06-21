@@ -1,25 +1,17 @@
-/**
- * Context builder for Cray Code.
- *
- * Constructs the full system prompt context sent to the LLM each turn.
- * Includes: git status + recent commits, project structure tree,
- * CRAY.md / AGENTS.md, memory files, tool descriptions, and platform info.
- *
- * Matches Claude Code's context.ts design.
- */
 import type { ToolUseContext } from './Tool.js';
-export interface ContextInput {
+export interface BuildContextInput {
     cwd: string;
     projectRoot?: string;
     settings?: {
-        provider: string;
-        model: string;
-        apiKey: string;
-        baseUrl: string;
-        permissionMode: string;
-        maxTurns: number;
-        verbose: boolean;
+        model?: string;
+        provider?: string;
+        apiKey?: string;
+        baseUrl?: string;
+        permissionMode?: string;
+        maxTurns?: number;
+        verbose?: boolean;
+        [key: string]: unknown;
     };
 }
-export declare function buildContext(input: ContextInput): Promise<ToolUseContext>;
+export declare function buildContext(input: BuildContextInput): Promise<ToolUseContext>;
 //# sourceMappingURL=context.d.ts.map

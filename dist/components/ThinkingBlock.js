@@ -1,29 +1,37 @@
 import { jsxs as _jsxs, jsx as _jsx } from "react/jsx-runtime";
 /**
- * ThinkingBlock — renders model thinking inline like Claude Code.
+ * ThinkingBlock — Renders model thinking inline, Claude Code style.
  *
- * Streaming mode:
- *   Thought for 3s
- *   最后一行思考内容不断更新...
+ * Collapsed (default, streaming or finished):
+ *   ∴ Thinking  [Ctrl+O to expand]
  *
- * Finished (collapsed):
- *   Thought for 7s > 第一行思考内容
+ * Expanded (press 'o' or in transcript/verbose mode):
+ *   ∴ Thinking…
+ *     [thinking content in dimmed markdown]
+ *
+ * Referenced from Claude Code's AssistantThinkingMessage.tsx.
  */
-import { useState } from 'react';
+import React, { useState } from 'react';
 import { Text, Box } from 'ink';
-export const ThinkingBlock = ({ lastLine, elapsed, started, finished, completeElapsed, firstLine }) => {
-    const [expanded, setExpanded] = useState(false);
-    const displayElapsed = finished ? (completeElapsed ?? elapsed) : elapsed;
-    const summary = (firstLine || lastLine)?.trim();
-    if (!started)
+import { THEREFORE } from '../constants/figures.js';
+// ─── Component ─────────────────────────────────────────────────
+export const ThinkingBlock = React.memo(({ thinking, expanded: forceExpanded = false, hideInTranscript = false, showToggleHint = true, elapsed, }) => {
+    const [expanded, setExpanded] = useState(forceExpanded);
+    if (!thinking || hideInTranscript)
         return null;
-    const arrow = expanded ? 'v' : '>';
-    // Finished + collapsed: one-line summary
-    if (finished && !expanded) {
-        return (_jsx(Box, { children: _jsxs(Text, { dimColor: true, children: ["Thought for ", displayElapsed, "s ", arrow, ' ', summary?.length > 120 ? summary.slice(0, 117) + '...' : summary] }) }));
+    const isExpanded = forceExpanded || expanded;
+    // Only show elapsed when it's genuinely available (> 0 seconds).
+    // 0.0s is misleading — it means the timing metadata was unavailable or
+    // the thinking was instantaneous (both cases: don't show anything).
+    const duration = (elapsed != null && elapsed > 0) ? ` ${elapsed.toFixed(1)}s` : '';
+    const tokens = ` ${Math.round(thinking.length / 4)} tokens`;
+    // ── Collapsed: one line ──
+    if (!isExpanded) {
+        return (_jsx(Box, { children: _jsxs(Text, { dimColor: true, italic: true, children: [THEREFORE, " Thinking", duration, _jsxs(Text, { dimColor: true, children: [" \u00B7 ", tokens] }), showToggleHint && (_jsx(Text, { dimColor: true, children: "  (o to expand)" }))] }) }));
     }
-    // Streaming or expanded: header + only the current last line
-    const displayLine = lastLine.split('\n').pop() || '';
-    return (_jsxs(Box, { flexDirection: "column", children: [_jsxs(Text, { dimColor: true, children: ["Thought for ", displayElapsed, "s", ' ', finished ? arrow : ''] }), displayLine && (_jsx(Text, { dimColor: true, children: displayLine }))] }));
-};
+    // ── Expanded: header + content ──
+    return (_jsxs(Box, { flexDirection: "column", gap: 1, children: [_jsxs(Text, { dimColor: true, italic: true, children: [THEREFORE, " Thinking", duration, " \u00B7 ", tokens] }), _jsx(Box, { paddingLeft: 2, children: _jsx(Text, { dimColor: true, children: thinking.length > 2000
+                        ? thinking.slice(0, 2000) + '\n…[truncated]'
+                        : thinking }) })] }));
+});
 //# sourceMappingURL=ThinkingBlock.js.map

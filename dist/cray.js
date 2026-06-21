@@ -107,6 +107,16 @@ export class CrayCode extends EventEmitter {
                 verbose: this.options.verbose,
             },
         });
+        // If we resumed a session, inject the loaded messages into the tool
+        // context so query.ts sees them in historyToConversation().  Without
+        // this, the LLM receives an empty conversation even though appState
+        // holds the correct message list.
+        if (sessionToResume) {
+            const loaded = getStore().getState().messages;
+            if (loaded.length > 0) {
+                this.toolContext.messages = loaded;
+            }
+        }
         // 3. Configure permission context
         const permContext = getDefaultPermissionContext();
         permContext.mode = this.options.permissionMode;
@@ -181,6 +191,7 @@ export class CrayCode extends EventEmitter {
             allowedTools: options?.allowedTools,
             isSubAgent: options?.isSubAgent ?? false,
             maxTurns: this.options.maxTurns,
+            accumulated: true,
         })) {
             if (event.type === 'done') {
                 messages.push(...event.messages);
@@ -222,7 +233,9 @@ export class CrayCode extends EventEmitter {
     // ─── Command Execution ──────────────────────────────────────────────
     /** Execute a slash command (e.g., /help, /model, /config). */
     async executeCommand(input) {
-        const match = input.match(/^\/(\w+)\s*(.*)/);
+        // Match /command-name (supports hyphens, underscores, alphanumeric).
+        // Using \S+ captures the full command token including hyphens.
+        const match = input.match(/^\/(\S+)\s*(.*)/);
         if (!match) {
             return { success: false, message: 'Not a command. Use /help for available commands.' };
         }
@@ -232,19 +245,28 @@ export class CrayCode extends EventEmitter {
             return { success: false, message: `Unknown command: /${commandName}. Type /help for available commands.` };
         }
         const args = argsString ? argsString.trim().split(/\s+/) : [];
-        return cmd.execute(args, {
-            cwd: this.options.cwd,
-            settings: {
-                model: this.options.model,
-                provider: this.options.provider,
-                apiKey: this.options.apiKey,
-                baseUrl: this.options.baseUrl,
-                permissionMode: this.options.permissionMode,
-                maxTurns: this.options.maxTurns,
-                verbose: this.options.verbose,
-            },
-            logDebug: (msg) => this.log(msg),
-        });
+        try {
+            return await cmd.execute(args, {
+                cwd: this.options.cwd,
+                settings: {
+                    model: this.options.model,
+                    provider: this.options.provider,
+                    apiKey: this.options.apiKey,
+                    baseUrl: this.options.baseUrl,
+                    permissionMode: this.options.permissionMode,
+                    maxTurns: this.options.maxTurns,
+                    verbose: this.options.verbose,
+                },
+                logDebug: (msg) => this.log(msg),
+                // Pass a reference to the toolContext so /clear and /resume can
+                // modify the query loop's active message list.
+                _toolContext: this.toolContext,
+            });
+        }
+        catch (err) {
+            this.log(`Command /${commandName} failed: ${err.message}`);
+            return { success: false, message: `Command failed: ${err.message}` };
+        }
     }
     // ─── Context Compaction ──────────────────────────────────────────────
     /** Compact conversation context: summarize old turns, keep the last N intact. */
@@ -308,8 +330,13 @@ export class CrayCode extends EventEmitter {
         return WELCOME_MESSAGE;
     }
     // ─── Cleanup ────────────────────────────────────────────────────────
+    _shuttingDown = false;
     /** Gracefully shut down Cray Code */
     async shutdown() {
+        // Guard against double-shutdown (SIGINT handler + finally block)
+        if (this._shuttingDown)
+            return;
+        this._shuttingDown = true;
         this.log('Shutting down Cray Code...');
         // Flush all pending message writes first
         await flushSessionStorage();

@@ -61,5 +61,14 @@ export const GlobTool = buildTool({
     renderToolUseMessage(input) {
         return `Searching files: ${input.pattern}`;
     },
+    isSearchOrReadCommand(_input) {
+        return { isSearch: true, isRead: false };
+    },
+    async prompt() {
+        return [
+            '- GlobTool: Fast file pattern matching (glob). Use to find files by name/path.',
+            '  Supports ** for recursive matching. Prefer GlobTool over `ls` or `find`.',
+        ].join('\n');
+    },
 });
 //# sourceMappingURL=GlobTool.js.map

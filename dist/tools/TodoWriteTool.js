@@ -96,11 +96,15 @@ export const TodoWriteTool = buildTool({
         return { behavior: 'allow' };
     },
     async call(input, context) {
-        const todos = input.todos.map((t) => ({
-            content: t.content,
-            status: t.status,
-            activeForm: t.activeForm,
-        }));
+        const todos = input.todos.map((t) => {
+            // Support both `content` (our schema) and `name` (Claude Code convention)
+            const content = t.content || t.name || '';
+            return {
+                content,
+                status: t.status || 'pending',
+                activeForm: t.activeForm || t.activeForm || `${content}...`,
+            };
+        });
         // Persist todos in AppState for cross-turn tracking
         const state = getAppState();
         const agentId = state.isSubAgent ? undefined : undefined; // Keep simple for now
@@ -120,12 +124,12 @@ export const TodoWriteTool = buildTool({
         context.logDebug(`Todo updated: ${completed}/${total} completed, ${inProgress} in progress, ${pending} pending`);
         // Format summary for display
         const summaryLines = finalTodos.map((t) => {
-            const icon = t.status === 'completed' ? '[x]' : t.status === 'in_progress' ? '[>]' : '[ ]';
+            const icon = t.status === 'completed' ? '[OK]' : t.status === 'in_progress' ? '[>]' : '[ ]';
             return `${icon} ${t.content}`;
         });
         return {
             data: summaryLines.join('\n'),
-            content: `Todos have been modified successfully. Ensure that you continue to use the todo list to track your progress. Please proceed with the current tasks if applicable.`,
+            content: summaryLines.join('\n'),
             title: total > 0 ? `Todo (${completed}/${total})` : 'Todo (empty)',
         };
     },

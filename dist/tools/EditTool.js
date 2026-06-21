@@ -6,6 +6,7 @@ import { z } from 'zod';
 import { readFile, writeFile } from 'fs/promises';
 import * as path from 'path';
 import { buildTool } from '../Tool.js';
+import { invalidateFileCache } from '../services/fileCache.js';
 export const EDIT_TOOL_NAME = 'edit';
 const inputSchema = z.object({
     file_path: z.string().describe('The absolute path to the file to modify'),
@@ -40,6 +41,14 @@ export const EditTool = buildTool({
         };
     },
     async call(input, context) {
+        if (!input.file_path) {
+            return {
+                data: '',
+                content: 'Error: file_path is required. Provide the absolute path to the file to edit.',
+                isError: true,
+                title: 'Edit Error',
+            };
+        }
         const filePath = path.resolve(input.file_path);
         try {
             const original = await readFile(filePath, 'utf-8');
@@ -57,6 +66,7 @@ export const EditTool = buildTool({
                 const modified = parts.join(input.new_string);
                 const count = parts.length - 1;
                 await writeFile(filePath, modified, 'utf-8');
+                invalidateFileCache(filePath);
                 const msg = `Replaced ${count} occurrences in ${path.basename(filePath)}`;
                 return { data: msg, content: msg, title: `Edit: ${path.basename(filePath)}` };
             }
@@ -82,6 +92,7 @@ export const EditTool = buildTool({
             }
             const modified = original.slice(0, index) + input.new_string + original.slice(index + input.old_string.length);
             await writeFile(filePath, modified, 'utf-8');
+            invalidateFileCache(filePath);
             const msg = `Edited ${path.basename(filePath)} (1 replacement)`;
             return { data: msg, content: msg, title: `Edit: ${path.basename(filePath)}` };
         }
@@ -97,6 +108,14 @@ export const EditTool = buildTool({
     renderToolUseMessage(input) {
         const op = input.replace_all ? 'Replace all' : 'Replace';
         return `${op} in ${path.basename(input.file_path)}: "${input.old_string.slice(0, 40)}..."`;
+    },
+    async prompt() {
+        return [
+            '- EditTool: Performs exact string replacement in a file. Use for surgical/precise changes.',
+            '  `old_string` must match the file exactly (including whitespace). Use `replace_all: true`',
+            '  to replace all occurrences. Read the file first to get the exact string to match.',
+            '  The edit fails if old_string is not unique (unless replace_all is used).',
+        ].join('\n');
     },
 });
 //# sourceMappingURL=EditTool.js.map

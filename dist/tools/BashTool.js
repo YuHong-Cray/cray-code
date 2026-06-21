@@ -5,10 +5,50 @@
 import { z } from 'zod';
 import { buildTool } from '../Tool.js';
 import { execFileSync, spawn, execSync } from 'child_process';
+import { existsSync } from 'fs';
 import { isSandboxEnabled, applySandbox } from '../utils/sandbox.js';
 export const BASH_TOOL_NAME = 'bash';
+// ─── Shell detection ──────────────────────────────────────────
+/** Detect the best available shell on this system */
+function getShell() {
+    if (process.platform !== 'win32')
+        return true; // Use system default
+    // On Windows, prefer Git Bash (shipped with Git for Windows)
+    const candidates = [
+        'C:\\Program Files\\Git\\usr\\bin\\bash.exe',
+        'C:\\Program Files\\Git\\bin\\bash.exe',
+        'C:\\msys64\\usr\\bin\\bash.exe',
+        'C:\\cygwin64\\bin\\bash.exe',
+    ];
+    for (const c of candidates) {
+        if (existsSync(c))
+            return c;
+    }
+    return true; // Fallback to cmd.exe (very limited)
+}
+/**
+ * Detect PowerShell-like commands and auto-reject with a helpful message.
+ * Prevents cmd.exe from silently hanging on unknown commands.
+ */
+function isPowerShellCommand(command) {
+    const trimmed = command.trim().toLowerCase();
+    const psPatterns = [
+        /^powershell\s/, /^pwsh\s/, /^get-content\b/, /^set-content\b/,
+        /^get-childitem\b/, /^get-item\b/, /^copy-item\b/, /^move-item\b/,
+        /^remove-item\b/, /^new-item\b/, /^invoke-\w/, /^start-\w/,
+        /^test-\w/, /^select-\w/, /^where-\w/, /^foreach-\w/,
+        /^write-\w/, /^out-\w/, /^convertto-\w/, /^set-\w/,
+        /@"/, /"\s*-Path\s/, /-Raw\b/, /-Encoding\b/,
+    ];
+    for (const p of psPatterns) {
+        if (p.test(trimmed)) {
+            return `PowerShell command detected: "${command.slice(0, 80)}". Use bash syntax instead. Examples:\n  cat file.txt (not Get-Content)\n  grep pattern file (not Select-String)\n  ls (not Get-ChildItem)\n  cp source dest (not Copy-Item)`;
+        }
+    }
+    return null;
+}
 const inputSchema = z.object({
-    command: z.string().describe('The shell command to execute'),
+    command: z.string().describe('The shell command to execute — use bash/Unix syntax'),
     description: z.string().describe('Clear, concise description of what this command does'),
     timeout: z.number().optional().describe('Optional timeout in milliseconds (max 600000)'),
     workdir: z.string().optional().describe('Working directory for the command'),
@@ -57,6 +97,18 @@ export const BashTool = buildTool({
     async call(input, context) {
         const timeout = Math.min(input.timeout ?? 120_000, 600_000);
         const cwd = input.workdir ?? context.cwd;
+        // Auto-reject PowerShell commands with helpful message
+        const psRejection = isPowerShellCommand(input.command);
+        if (psRejection) {
+            return {
+                data: '',
+                content: psRejection,
+                isError: true,
+                title: `Bash: invalid command`,
+            };
+        }
+        const shell = getShell();
+        const shellLabel = typeof shell === 'string' ? shell : (process.platform === 'win32' ? 'cmd.exe' : '/bin/bash');
         return new Promise((resolve) => {
             let command = input.command;
             if (isSandboxEnabled()) {
@@ -64,14 +116,14 @@ export const BashTool = buildTool({
             }
             try {
                 // For simple commands without shell features, use execFileSync for safety
+                // When shell is active, pass command as string to avoid DEP0190 warning
                 if (!command.includes('&&') && !command.includes('|') && !command.includes(';') && !command.includes('>') && !command.includes('<')) {
-                    const [cmd, ...args] = parseCommandArgs(command);
-                    const result = execFileSync(cmd, args, {
-                        cwd,
-                        timeout,
-                        encoding: 'utf-8',
-                        maxBuffer: 10 * 1024 * 1024,
-                    });
+                    const result = shell
+                        ? execSync(command, { cwd, timeout, encoding: 'utf-8', shell: shell, maxBuffer: 10 * 1024 * 1024 })
+                        : (() => {
+                            const [cmd, ...args] = parseCommandArgs(command);
+                            return execFileSync(cmd, args, { cwd, timeout, encoding: 'utf-8', maxBuffer: 10 * 1024 * 1024 });
+                        })();
                     const truncated = result.length > 100_000;
                     const output = truncated ? result.slice(0, 100_000) + '\n... [truncated]' : result;
                     resolve({
@@ -82,11 +134,11 @@ export const BashTool = buildTool({
                     });
                     return;
                 }
-                // For piped/chained commands, use spawn
-                const child = spawn(command, [], {
+                // For piped/chained commands, use spawn with bash (no args array — avoids DEP0190)
+                const child = spawn(command, {
                     cwd,
                     timeout,
-                    shell: true,
+                    shell,
                     stdio: ['ignore', 'pipe', 'pipe'],
                 });
                 let stdout = '';
@@ -178,12 +230,23 @@ export const BashTool = buildTool({
     renderToolUseMessage(input) {
         return `$ ${input.command}`;
     },
-    renderToolResultMessage(input, result) {
+    renderToolResultMessage(result) {
         if (result.isError)
             return `Bash failed: ${result.content?.slice(0, 200)}`;
         if (result.truncated)
             return `${result.content?.slice(0, 500)}\n... [output truncated]`;
         return result.content ?? '';
+    },
+    async prompt() {
+        return [
+            '- BashTool: Executes shell commands using bash syntax. Use for running builds, tests, git',
+            '  operations, package management (npm, pip, cargo), and file system operations.',
+            '  IMPORTANT: Prefer dedicated tools (Read, Write, Glob, Grep) over bash equivalents.',
+            '  NEVER use bash heredocs (cat <<EOF) to write files — use WriteTool instead.',
+            '  Always use Unix-style paths (forward slashes) even on Windows.',
+            '  Always provide a clear description with each command.',
+            '  Timeout: default 120s, max 600s. Use bash for commands that other tools cannot handle.',
+        ].join('\n');
     },
 });
 /**

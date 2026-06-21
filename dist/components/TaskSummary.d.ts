@@ -24,10 +24,14 @@ export interface TaskSummaryData {
     duration?: string;
     /** Total turns taken */
     totalTurns?: number;
+    /** Human-readable description of what was accomplished */
+    description?: string;
+    /** Thinking elapsed time in seconds (from thinking_done) */
+    thinkingElapsed?: number;
 }
 export declare const TaskSummary: React.FC<{
     data: TaskSummaryData;
-    showDiffs?: boolean;
     terminalWidth?: number;
+    diffsExpanded?: boolean;
 }>;
 //# sourceMappingURL=TaskSummary.d.ts.map

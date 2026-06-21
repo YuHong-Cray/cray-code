@@ -62,6 +62,12 @@ export function createMCPTool(serverName, toolName, toolDescription, toolInputSc
                 };
             }
         },
+        async prompt() {
+            return [
+                `- MCP tool: \`${serverName}\` → \`${toolName}\`. ${toolDescription}`,
+                '  This is an externally-provided tool. Use it as documented by the MCP server.',
+            ].join('\n');
+        },
     });
 }
 //# sourceMappingURL=MCPTool.js.map

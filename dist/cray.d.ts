@@ -101,6 +101,7 @@ export declare class CrayCode extends EventEmitter {
     };
     /** Display welcome message in the terminal */
     getWelcomeMessage(): string;
+    private _shuttingDown;
     /** Gracefully shut down Cray Code */
     shutdown(): Promise<void>;
     /** Refresh the tool context with current state */

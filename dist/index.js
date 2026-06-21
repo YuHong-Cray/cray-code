@@ -30,6 +30,7 @@ program
     .option('-v, --verbose', 'Enable verbose logging', false)
     .option('--max-turns <number>', 'Max agent turns', '25')
     .option('--resume <sessionId>', 'Resume a previous conversation by session ID')
+    .option('-c, --continue', 'Continue the most recent session (auto-detected by directory)')
     .option('--setup', 'Re-run the setup wizard')
     .option('--show-welcome', 'Show welcome banner and exit')
     .option('--list-sessions', 'List saved sessions and exit')
@@ -70,10 +71,11 @@ program
         }
     }
     const config = loadConfig();
-    // Auto-continue: when no explicit --resume is given, detect last session
-    // from the same working directory so the session ID chain is never broken.
+    // Auto-continue: when `--continue` is passed or no explicit --resume is
+    // given, detect the last session from the same working directory.
     let resumeId = options.resume;
-    if (!resumeId) {
+    const shouldContinue = options.continue || !resumeId;
+    if (shouldContinue) {
         try {
             const { loadLastSession } = await import('./services/sessionStorage.js');
             const resolvedCwd = options.dir ? resolve(options.dir) : process.cwd();

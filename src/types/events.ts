@@ -2,22 +2,40 @@
  * events.ts — Query event types for Cray Code.
  *
  * Mirrors Claude Code's pattern: query() yields typed events that the
- * React/Ink REPL consumes via for-await and dispatches to state updates.
+ * React/Ink REPL consumes via for-await and dispatches to state updates via
+ * handleMessageFromStream().
  *
- * Event flow:
- *   thinking_delta (repeat) → text_delta (repeat) → tool_use → tool_result
- *   → [repeat tool_use/tool_result per turn] → done
+ * Events flow:
+ *   request_start
+ *   → stream_event (stream_request_start)
+ *   → stream_event (message_start)        [TTFT recorded]
+ *   → stream_event (content_block_start)  [text/thinking/tool_use]
+ *   → stream_event (content_block_delta)  [repeated for each chunk]
+ *   → stream_event (content_block_stop)
+ *   → stream_event (message_stop)
+ *   → tool_start → tool_end  [per tool_use]
+ *   → turn_end
+ *   → [repeat for multi-turn tool loops]
+ *   → done
  */
 
-import type { Message, TokenUsage, ToolUseContent } from './message.js';
+import type { Message, TokenUsage } from './message.js';
+import type {
+  LLMStreamEvent,
+  LLMContentBlock,
+  LLMDelta,
+} from '../services/llm.js';
 
-// ─── Thinking Events ──────────────────────────────────────────────────
+// ─── Stream Event (wrapper) ──────────────────────────────────────────────
 
-export interface ThinkingDeltaEvent {
-  type: 'thinking_delta';
-  text: string;
-  turn: number;
+export interface StreamWrapperEvent {
+  type: 'stream_event';
+  event: LLMStreamEvent;
+  /** Time-to-first-token in ms (set on message_start) */
+  ttftMs?: number;
 }
+
+// ─── Thinking Events ──────────────────────────────────────────────────────
 
 export interface ThinkingDoneEvent {
   type: 'thinking_done';
@@ -26,7 +44,7 @@ export interface ThinkingDoneEvent {
   turn: number;
 }
 
-// ─── Text Events ──────────────────────────────────────────────────────
+// ─── Text Events ─────────────────────────────────────────────────────────
 
 export interface TextDeltaEvent {
   type: 'text_delta';
@@ -34,7 +52,7 @@ export interface TextDeltaEvent {
   turn: number;
 }
 
-// ─── Tool Events ──────────────────────────────────────────────────────
+// ─── Tool Events ─────────────────────────────────────────────────────────
 
 export interface ToolStartEvent {
   type: 'tool_start';
@@ -58,12 +76,14 @@ export interface ToolEndEvent {
   toolName: string;
   result: string;
   isError: boolean;
+  /** Human-readable title from the tool's return (e.g. "Read: foo.py (lines 1-200 of 2000)") */
+  title?: string;
   newMessages?: Message[];
   contextModifier?: (ctx: any) => any;
   turn: number;
 }
 
-// ─── Turn Events ──────────────────────────────────────────────────────
+// ─── Turn Events ─────────────────────────────────────────────────────────
 
 export interface TurnEndEvent {
   type: 'turn_end';
@@ -73,7 +93,7 @@ export interface TurnEndEvent {
   totalOutputTokens: number;
 }
 
-// ─── Lifecycle Events ──────────────────────────────────────────────────
+// ─── Lifecycle Events ─────────────────────────────────────────────────────
 
 export interface RequestStartEvent {
   type: 'request_start';
@@ -99,7 +119,7 @@ export interface DoneEvent {
   elapsedMs?: number;
 }
 
-// ─── Permission Events ────────────────────────────────────────────────
+// ─── Permission Events ────────────────────────────────────────────────────
 
 export interface PermissionAskEvent {
   type: 'permission_ask';
@@ -109,7 +129,7 @@ export interface PermissionAskEvent {
   resolve: (answer: 'allow' | 'deny' | 'allowAll') => void;
 }
 
-// ─── Verification Events ──────────────────────────────────────────────
+// ─── Verification Events ──────────────────────────────────────────────────
 
 export interface VerificationEvent {
   type: 'verification';
@@ -117,10 +137,26 @@ export interface VerificationEvent {
   message?: string;
 }
 
-// ─── Union Type ───────────────────────────────────────────────────────
+// ─── Final Message Events (from done → handleMessageFromStream) ───────────
+
+/** Yields individual messages from the done event for clean React integration */
+export interface AssistantMessageEvent {
+  type: 'assistant';
+  message: Message;
+  /** Thinking metadata from the turn */
+  thinkingElapsed?: number;
+  thinkingSummary?: string;
+}
+
+export interface UserMessageEvent {
+  type: 'user';
+  message: Message;
+}
+
+// ─── Union Type ──────────────────────────────────────────────────────────
 
 export type QueryEvent =
-  | ThinkingDeltaEvent
+  | StreamWrapperEvent
   | ThinkingDoneEvent
   | TextDeltaEvent
   | ToolStartEvent
@@ -132,4 +168,6 @@ export type QueryEvent =
   | CancelledEvent
   | DoneEvent
   | PermissionAskEvent
-  | VerificationEvent;
+  | VerificationEvent
+  | AssistantMessageEvent
+  | UserMessageEvent;

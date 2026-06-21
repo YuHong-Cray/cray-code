@@ -50,6 +50,15 @@ export declare function flushSessionStorageSync(): void;
 export declare function loadSession(cwd: string, sessionId: string): Promise<Message[]>;
 export declare function loadSessionFromFile(filePath: string): Promise<Message[]>;
 export declare function deleteSession(cwd: string, sessionId: string): Promise<boolean>;
+/**
+ * Delete the last-session.json pointer so Next restart does NOT auto-resume
+ * the cleared session.
+ */
+export declare function deleteLastSession(): Promise<void>;
+/**
+ * Generate a new unique session ID.
+ */
+export declare function generateSessionId(): string;
 export declare function getCurrentSessionId(): string | null;
 export declare function setCurrentSessionId(id: string): void;
 export interface LastSessionInfo {

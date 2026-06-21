@@ -248,7 +248,7 @@ export async function loadSessionFromFile(filePath) {
                 const entry = JSON.parse(line);
                 // Restore: normalize disk format (type field) → memory format (role field)
                 const { parentUuid, sessionId: sid, timestamp: ts, type, ...rest } = entry;
-                if (type && entry.id) {
+                if (type && (entry.id || entry.uuid)) {
                     const msg = {
                         ...rest,
                         role: type, // disk uses 'type', memory uses 'role'
@@ -276,6 +276,24 @@ export async function deleteSession(cwd, sessionId) {
     catch {
         return false;
     }
+}
+/**
+ * Delete the last-session.json pointer so Next restart does NOT auto-resume
+ * the cleared session.
+ */
+export async function deleteLastSession() {
+    try {
+        await unlink(LAST_SESSION_FILE);
+    }
+    catch {
+        // File may not exist — that's fine.
+    }
+}
+/**
+ * Generate a new unique session ID.
+ */
+export function generateSessionId() {
+    return `cray-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
 }
 // ─── Get current session ID ───────────────────────────────────────────
 let currentSessionId = null;

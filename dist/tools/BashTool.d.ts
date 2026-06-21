@@ -13,13 +13,13 @@ export declare const BashTool: ToolDef<z.ZodObject<{
 }, "strip", z.ZodTypeAny, {
     command: string;
     description: string;
-    workdir?: string | undefined;
     timeout?: number | undefined;
+    workdir?: string | undefined;
 }, {
     command: string;
     description: string;
-    workdir?: string | undefined;
     timeout?: number | undefined;
+    workdir?: string | undefined;
 }>, string>;
 /**
  * Security functions for shell command analysis

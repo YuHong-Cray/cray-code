@@ -8,14 +8,23 @@ export const MessageView = ({ message, index }) => {
             : message.content.filter((c) => c.type === 'text').map((c) => c.text).join('');
         return (_jsx(Box, { marginY: 1, flexDirection: "column", children: _jsxs(Text, { bold: true, color: "#A29BFE", children: ["Cray> ", text.slice(0, 500)] }) }, message.id));
     }
-    if (message.role === 'system')
-        return null;
+    // System messages — render as dim informational text (command results, status, etc.)
+    if (message.role === 'system') {
+        const sysText = typeof message.content === 'string'
+            ? message.content
+            : Array.isArray(message.content)
+                ? message.content.map((c) => (typeof c === 'string' ? c : c.text ?? '')).join('')
+                : String(message.content ?? '');
+        if (!sysText.trim())
+            return null;
+        return (_jsx(Box, { flexDirection: "column", marginBottom: 1, children: _jsx(Text, { color: "#636E72", children: sysText }) }, message.id));
+    }
     // Assistant message
     const content = Array.isArray(message.content) ? message.content : [{ type: 'text', text: String(message.content) }];
     return (_jsx(Box, { flexDirection: "column", marginBottom: 1, children: content.map((block, bi) => {
             switch (block.type) {
                 case 'thinking':
-                    return _jsx(ThinkingBlock, { lastLine: block.thinking ?? '', firstLine: (block.thinking ?? '').split('\n').find((l) => l.trim())?.trim() ?? '', elapsed: 0, started: true, finished: true, completeElapsed: 0 }, `t-${bi}`);
+                    return _jsx(ThinkingBlock, { thinking: block.thinking ?? '' }, `t-${bi}`);
                 case 'text':
                     return (_jsx(Box, { children: _jsx(Text, { children: block.text }) }, `x-${bi}`));
                 case 'tool_use':

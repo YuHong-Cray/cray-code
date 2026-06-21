@@ -1,26 +1,26 @@
 /**
- * ThinkingBlock — renders model thinking inline like Claude Code.
+ * ThinkingBlock — Renders model thinking inline, Claude Code style.
  *
- * Streaming mode:
- *   Thought for 3s
- *   最后一行思考内容不断更新...
+ * Collapsed (default, streaming or finished):
+ *   ∴ Thinking  [Ctrl+O to expand]
  *
- * Finished (collapsed):
- *   Thought for 7s > 第一行思考内容
+ * Expanded (press 'o' or in transcript/verbose mode):
+ *   ∴ Thinking…
+ *     [thinking content in dimmed markdown]
+ *
+ * Referenced from Claude Code's AssistantThinkingMessage.tsx.
  */
 import React from 'react';
 interface Props {
-    lastLine: string;
-    /** Seconds elapsed while thinking */
-    elapsed: number;
-    /** If true, show nothing (thinking hasn't started) */
-    started: boolean;
-    /** Is this a finished (collapsible) historical block, or currently streaming? */
-    finished: boolean;
-    /** Seconds at completion time */
-    completeElapsed?: number;
-    /** First line captured at end, used for collapsed summary */
-    firstLine?: string;
+    thinking: string;
+    /** Force expanded mode (e.g., transcript or verbose) */
+    expanded?: boolean;
+    /** Hide this block entirely (used for past thinking in transcript mode) */
+    hideInTranscript?: boolean;
+    /** Show a toggle hint "o to expand" when collapsed */
+    showToggleHint?: boolean;
+    /** Elapsed time in seconds */
+    elapsed?: number;
 }
 export declare const ThinkingBlock: React.FC<Props>;
 export {};

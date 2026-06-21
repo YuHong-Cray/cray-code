@@ -9,6 +9,8 @@
 
 // ─── Types ────────────────────────────────────────────────────────
 
+import { execFileSync } from 'child_process';
+
 export interface DiffLine {
   type: 'add' | 'del' | 'ctx';
   text: string;
@@ -279,4 +281,158 @@ export function writeDiff(content: string): DiffResult {
   };
 
   return { added: lines.length, removed: 0, hunks: [hunk] };
+}
+
+// ─── Git Diff Parser ──────────────────────────────────────────────
+
+/**
+ * Parse a git unified diff output string into a map of file path → DiffResult.
+ * Supports modified files, new files, and deleted files with multiple hunks each.
+ */
+export function parseGitDiffOutput(gitDiffOutput: string): Map<string, DiffResult> {
+  const result = new Map<string, DiffResult>();
+  const lines = gitDiffOutput.split('\n');
+
+  let currentFile: string | null = null;
+  let hunks: DiffHunk[] = [];
+  let totalAdded = 0;
+  let totalRemoved = 0;
+
+  // Current hunk being built
+  let hunkLines: DiffLine[] = [];
+  let hunkOldStart = 0;
+  let hunkOldLines = 0;
+  let hunkNewStart = 0;
+  let hunkNewLines = 0;
+  let inHunk = false;
+  let pendingDeleteFile: string | null = null;
+
+  function flushHunk() {
+    if (!inHunk || hunkLines.length === 0) return;
+    hunks.push({
+      oldStart: hunkOldStart,
+      oldLines: hunkOldLines,
+      newStart: hunkNewStart,
+      newLines: hunkNewLines,
+      lines: hunkLines,
+    });
+    hunkLines = [];
+    inHunk = false;
+  }
+
+  function flushFile() {
+    if (currentFile === null) return;
+    flushHunk();
+    if (hunks.length > 0) {
+      result.set(currentFile, { added: totalAdded, removed: totalRemoved, hunks });
+    }
+    currentFile = null;
+    hunks = [];
+    totalAdded = 0;
+    totalRemoved = 0;
+    pendingDeleteFile = null;
+  }
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+
+    if (line.startsWith('diff --git ')) {
+      flushFile();
+    } else if (line.startsWith('--- a/')) {
+      pendingDeleteFile = line.slice(6);
+    } else if (line.startsWith('+++ b/')) {
+      const path = line.slice(6);
+      if (path === '/dev/null') {
+        currentFile = pendingDeleteFile;
+      } else {
+        currentFile = path;
+      }
+    } else if (line.startsWith('@@ ')) {
+      flushHunk();
+      const m = line.match(/^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/);
+      if (m) {
+        hunkOldStart = parseInt(m[1]);
+        hunkOldLines = parseInt(m[2] || '1');
+        hunkNewStart = parseInt(m[3]);
+        hunkNewLines = parseInt(m[4] || '1');
+        hunkLines = [];
+        inHunk = true;
+      }
+    } else if (inHunk) {
+      if (line.startsWith('+')) {
+        hunkLines.push({ type: 'add', text: line.slice(1) });
+        totalAdded++;
+      } else if (line.startsWith('-')) {
+        hunkLines.push({ type: 'del', text: line.slice(1) });
+        totalRemoved++;
+      } else if (line.startsWith(' ')) {
+        hunkLines.push({ type: 'ctx', text: line.slice(1) });
+      }
+      // Skip git annotations like "\ No newline at end of file"
+    }
+  }
+
+  flushFile();
+  return result;
+}
+
+/**
+ * Run `git diff` in the given working directory and return a map of
+ * changed files → DiffResult. Captures both unstaged and staged changes.
+ *
+ * Thread-safe in the sense that it does not mutate any shared state;
+ * each call runs independent git processes.
+ *
+ * Returns an empty map if:
+ *  - `cwd` is not a git repository
+ *  - git is not installed or unavailable
+ *  - there are no uncommitted changes
+ */
+export function getGitDiffMap(cwd: string): Map<string, DiffResult> {
+  const map = new Map<string, DiffResult>();
+
+  // Unstaged changes
+  try {
+    const out = execFileSync('git', ['diff', '--no-color'], {
+      cwd,
+      encoding: 'utf-8',
+      timeout: 5000,
+      maxBuffer: 10 * 1024 * 1024,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    if (out.trim()) {
+      const parsed = parseGitDiffOutput(out);
+      for (const [k, v] of parsed) map.set(k, v);
+    }
+  } catch {
+    // Not a git repo, git unavailable, or no changes
+  }
+
+  // Staged changes
+  try {
+    const out = execFileSync('git', ['diff', '--cached', '--no-color'], {
+      cwd,
+      encoding: 'utf-8',
+      timeout: 5000,
+      maxBuffer: 10 * 1024 * 1024,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    if (out.trim()) {
+      const parsed = parseGitDiffOutput(out);
+      for (const [k, v] of parsed) {
+        if (map.has(k)) {
+          const existing = map.get(k)!;
+          existing.hunks.push(...v.hunks);
+          existing.added += v.added;
+          existing.removed += v.removed;
+        } else {
+          map.set(k, v);
+        }
+      }
+    }
+  } catch {
+    // Not a git repo, git unavailable, or no changes
+  }
+
+  return map;
 }
