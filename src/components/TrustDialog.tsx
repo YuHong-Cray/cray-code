@@ -48,8 +48,8 @@ export function trustDirectory(dir: string): void {
     }
   } catch { /* start fresh */ }
   dirs.add(normalized);
-  mkdirSync(join(osHomedir(), '.cray'), { recursive: true });
-  writeFileSync(TRUST_FILE, JSON.stringify([...dirs], null, 2), 'utf-8');
+  mkdirSync(join(osHomedir(), '.cray'), { recursive: true, mode: 0o700 });
+  writeFileSync(TRUST_FILE, JSON.stringify([...dirs], null, 2), { encoding: 'utf-8', mode: 0o600 });
 }
 
 // ─── Component ───────────────────────────────────────────────────────
@@ -86,7 +86,7 @@ export const TrustDialog: React.FC<Props> = ({ cwd, onAccept, onReject }) => {
         <Text color="#6C5CE7">{WELCOME_MESSAGE}</Text>
       </Box>
 
-      <Box><Text dimColor>{lineSep}</Text></Box>
+      <Box overflowX="hidden"><Text dimColor>{lineSep}</Text></Box>
 
       {/* Trust prompt */}
       <Box flexDirection="column" marginY={1}>
@@ -94,7 +94,7 @@ export const TrustDialog: React.FC<Props> = ({ cwd, onAccept, onReject }) => {
         <Box marginTop={1}><Text bold>{cwd}</Text></Box>
       </Box>
 
-      <Box><Text dimColor>{lineSep}</Text></Box>
+      <Box overflowX="hidden"><Text dimColor>{lineSep}</Text></Box>
 
       <Box marginTop={1} flexDirection="column">
         <Box>

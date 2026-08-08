@@ -162,7 +162,7 @@ function renderToken(token: Token, key: number, ctx: RenderContext = {}): React.
 
     case 'hr':
       return (
-        <Box key={key}>
+        <Box key={key} overflowX="hidden">
           <Text dimColor>{'─'.repeat(80)}</Text>
         </Box>
       );

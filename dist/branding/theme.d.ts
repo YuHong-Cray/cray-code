@@ -1,7 +1,6 @@
 /**
  * Cray Code theme — clean, modern color palette.
  * Semantic color names for use in Ink components.
- * No Claude/Anthropic branding.
  */
 export declare const CRAY_THEME: {
     readonly primary: "#6C5CE7";

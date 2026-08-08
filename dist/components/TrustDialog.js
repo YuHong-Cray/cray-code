@@ -45,8 +45,8 @@ export function trustDirectory(dir) {
     }
     catch { /* start fresh */ }
     dirs.add(normalized);
-    mkdirSync(join(osHomedir(), '.cray'), { recursive: true });
-    writeFileSync(TRUST_FILE, JSON.stringify([...dirs], null, 2), 'utf-8');
+    mkdirSync(join(osHomedir(), '.cray'), { recursive: true, mode: 0o700 });
+    writeFileSync(TRUST_FILE, JSON.stringify([...dirs], null, 2), { encoding: 'utf-8', mode: 0o600 });
 }
 export const TrustDialog = ({ cwd, onAccept, onReject }) => {
     const [selected, setSelected] = useState(0); // 0 = "Yes", 1 = "No"
@@ -73,7 +73,7 @@ export const TrustDialog = ({ cwd, onAccept, onReject }) => {
         }
     });
     const lineSep = '─'.repeat(60);
-    return (_jsxs(Box, { flexDirection: "column", padding: 1, children: [_jsx(Box, { flexDirection: "column", marginBottom: 1, children: _jsx(Text, { color: "#6C5CE7", children: WELCOME_MESSAGE }) }), _jsx(Box, { children: _jsx(Text, { dimColor: true, children: lineSep }) }), _jsxs(Box, { flexDirection: "column", marginY: 1, children: [_jsx(Box, { children: _jsx(Text, { bold: true, color: "#FDCB6E", children: "Accessing workspace:" }) }), _jsx(Box, { marginTop: 1, children: _jsx(Text, { bold: true, children: cwd }) })] }), _jsx(Box, { children: _jsx(Text, { dimColor: true, children: lineSep }) }), _jsxs(Box, { marginTop: 1, flexDirection: "column", children: [_jsx(Box, { children: _jsx(Text, { children: "Quick safety check: Is this a project you created or one you trust?" }) }), _jsx(Box, { marginTop: 1, children: _jsx(Text, { dimColor: true, children: isHomeDir
+    return (_jsxs(Box, { flexDirection: "column", padding: 1, children: [_jsx(Box, { flexDirection: "column", marginBottom: 1, children: _jsx(Text, { color: "#6C5CE7", children: WELCOME_MESSAGE }) }), _jsx(Box, { overflowX: "hidden", children: _jsx(Text, { dimColor: true, children: lineSep }) }), _jsxs(Box, { flexDirection: "column", marginY: 1, children: [_jsx(Box, { children: _jsx(Text, { bold: true, color: "#FDCB6E", children: "Accessing workspace:" }) }), _jsx(Box, { marginTop: 1, children: _jsx(Text, { bold: true, children: cwd }) })] }), _jsx(Box, { overflowX: "hidden", children: _jsx(Text, { dimColor: true, children: lineSep }) }), _jsxs(Box, { marginTop: 1, flexDirection: "column", children: [_jsx(Box, { children: _jsx(Text, { children: "Quick safety check: Is this a project you created or one you trust?" }) }), _jsx(Box, { marginTop: 1, children: _jsx(Text, { dimColor: true, children: isHomeDir
                                 ? '⚠ You are in your HOME directory. Cray Code can access ALL your files.'
                                 : 'Cray Code will be able to read, edit, and execute files here.' }) }), isHomeDir && (_jsx(Box, { marginTop: 1, children: _jsx(Text, { dimColor: true, children: "Consider launching cray from a project folder instead." }) }))] }), _jsx(Box, { marginTop: 1, children: _jsx(Text, { dimColor: true, children: lineSep }) }), _jsxs(Box, { marginTop: 1, flexDirection: "column", children: [_jsx(Box, { children: _jsxs(Text, { color: selected === 0 ? '#FDCB6E' : undefined, bold: selected === 0, children: [selected === 0 ? '▶' : ' ', "  Yes, I trust this folder"] }) }), _jsx(Box, { children: _jsxs(Text, { color: selected === 1 ? '#FDCB6E' : undefined, bold: selected === 1, children: [selected === 1 ? '▶' : ' ', "  No, exit"] }) })] }), _jsx(Box, { marginTop: 1, children: _jsx(Text, { dimColor: true, children: "\u2191\u2193 navigate  \u00B7  Enter confirm  \u00B7  Y/N quick select" }) })] }));
 };

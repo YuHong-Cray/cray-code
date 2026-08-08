@@ -10,6 +10,7 @@
  */
 
 import type { ToolUseContent, ContentBlock, TokenUsage } from '../types/message.js';
+import { sanitizeContent } from '../utils/contentSanitizer.js';
 
 // ─── LLM Parameter Types ────────────────────────────────────────────────
 
@@ -23,7 +24,7 @@ export interface LLMParams {
   tools: ProviderTool[];
   maxTokens: number;
   abortSignal: AbortSignal;
-  /** Enable thinking/reasoning (Anthropic/DeepSeek extended thinking) */
+  /** Enable thinking/reasoning (DeepSeek extended thinking) */
   thinkingBudget?: number;
 }
 
@@ -104,9 +105,6 @@ export interface LLMResponse {
 export async function* streamLLM(params: LLMParams): AsyncGenerator<LLMStreamEvent> {
   const { provider } = params;
   switch (provider) {
-    case 'anthropic':
-      yield* streamAnthropic(params);
-      return;
     case 'ollama':
       yield* streamOpenAICompatible({
         ...params,
@@ -218,346 +216,7 @@ export async function streamLLMAccumulated(
   };
 }
 
-// ─── Anthropic Streaming ──────────────────────────────────────────────────
-
-async function* streamAnthropic(params: LLMParams): AsyncGenerator<LLMStreamEvent> {
-  const { model, apiKey, systemPrompt, messages, tools, maxTokens, abortSignal, thinkingBudget } = params;
-
-  // ── Stream watchdog (Claude Code pattern) ────────────────────────────
-  // Create a combined AbortController: respects external abortSignal AND
-  // internal idle watchdog. 90s without a chunk → abort → non-streaming fallback.
-  const IDLE_TIMEOUT_MS = 90_000;
-  const STALL_WARNING_MS = 30_000;
-  const streamController = new AbortController();
-
-  let watchdogTimer: ReturnType<typeof setTimeout> | null = null;
-  let lastChunkTime = Date.now();
-  let stalled = false;
-
-  const resetWatchdog = () => {
-    if (watchdogTimer) clearTimeout(watchdogTimer);
-    lastChunkTime = Date.now();
-    stalled = false;
-    watchdogTimer = setTimeout(() => {
-      streamController.abort();
-    }, IDLE_TIMEOUT_MS);
-  };
-
-  // Link external abort signal
-  const onExternalAbort = () => streamController.abort();
-  abortSignal?.addEventListener('abort', onExternalAbort, { once: true });
-
-  resetWatchdog();
-
-  const url = 'https://api.anthropic.com/v1/messages';
-
-  // ── Build request body with prompt caching (Claude Code pattern) ─────
-  const anthropicMessages = convertToAnthropicMessages(messages);
-
-  // Add cache_control breakpoints to last 2 messages for prompt caching
-  const messagesWithCache = addCacheBreakpoints(anthropicMessages);
-
-  // System prompt as content block with cache_control (instead of plain string)
-  const systemBlocks: any[] = [
-    {
-      type: 'text',
-      text: systemPrompt,
-      cache_control: { type: 'ephemeral' },
-    },
-  ];
-
-  const body: any = {
-    model,
-    max_tokens: maxTokens || 8192,
-    stream: true,
-    system: systemBlocks,
-    messages: messagesWithCache,
-  };
-
-  // Enable extended thinking
-  body.thinking = { type: 'enabled', budget_tokens: thinkingBudget ?? 4000 };
-
-  // Tools with cache_control on last tool
-  if (tools.length > 0) {
-    const lastIdx = tools.length - 1;
-    body.tools = tools.map((t, i) => ({
-      name: t.name,
-      description: t.description,
-      input_schema: t.input_schema,
-      ...(i === lastIdx ? { cache_control: { type: 'ephemeral' } } : {}),
-    }));
-  }
-
-  // ── Streaming request ────────────────────────────────────────────────
-  let response: Response;
-  try {
-    response = await fetch(url, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-api-key': apiKey,
-        'anthropic-version': '2023-06-01',
-      },
-      body: JSON.stringify(body),
-      signal: streamController.signal,
-    });
-  } catch (fetchErr: any) {
-    // Clean up
-    if (watchdogTimer) clearTimeout(watchdogTimer);
-    abortSignal?.removeEventListener('abort', onExternalAbort);
-
-    // If aborted by watchdog (not by user), fall back to non-streaming
-    if (fetchErr.name === 'AbortError' && !abortSignal?.aborted) {
-      yield* nonStreamingAnthropicFallback({
-        model, apiKey, systemPrompt, messages, tools,
-        maxTokens, thinkingBudget,
-      });
-      return;
-    }
-    // User-initiated abort or other fetch error
-    yield { type: 'error', message: `Anthropic API request failed: ${fetchErr.message}` };
-    return;
-  }
-
-  if (!response.ok) {
-    if (watchdogTimer) clearTimeout(watchdogTimer);
-    abortSignal?.removeEventListener('abort', onExternalAbort);
-    const errText = await response.text().catch(() => 'Unknown error');
-    const detail = errText.length > 500 ? errText.slice(0, 500) + '…' : errText;
-    yield { type: 'error', message: `Anthropic API ${response.status}: ${detail}` };
-    return;
-  }
-
-  const reader = response.body?.getReader();
-  if (!reader) {
-    if (watchdogTimer) clearTimeout(watchdogTimer);
-    abortSignal?.removeEventListener('abort', onExternalAbort);
-    yield { type: 'error', message: 'No response stream' };
-    return;
-  }
-
-  const decoder = new TextDecoder();
-  let buffer = '';
-
-  try {
-    while (true) {
-      let done = false;
-      let value: Uint8Array = new Uint8Array(0);
-      try {
-        const readResult = await reader.read();
-        done = readResult.done;
-        value = readResult.value!;
-      } catch (readErr: any) {
-        // Reader was aborted — likely by watchdog (not user abort)
-        if (readErr.name === 'AbortError' && !abortSignal?.aborted) {
-          yield { type: 'error', message: 'Stream timed out after 90s of inactivity. The model may be overloaded.' };
-          return;
-        }
-        throw readErr;
-      }
-
-      resetWatchdog(); // Got data — reset the idle timer
-
-      buffer += decoder.decode(value, { stream: true });
-      const lines = buffer.split('\n');
-      buffer = lines.pop() || '';
-
-      for (const line of lines) {
-        if (!line.startsWith('data: ')) continue;
-        const json = line.slice(6).trim();
-        if (!json || json === '[DONE]') continue;
-
-        let event: any;
-        try { event = JSON.parse(json); } catch { continue; }
-
-        // ── Stall detection (Claude Code pattern) ─────────────────
-        const now = Date.now();
-        if (!stalled && (now - lastChunkTime) > STALL_WARNING_MS) {
-          stalled = true;
-          // Log only — don't interrupt the stream for minor stalls
-        }
-
-        switch (event.type) {
-          case 'message_start':
-            yield {
-              type: 'message_start',
-              usage: event.message?.usage ?? null,
-            };
-            break;
-
-          case 'content_block_start': {
-            const cb = event.content_block;
-            yield {
-              type: 'content_block_start',
-              index: event.index,
-              content_block: cb.type === 'tool_use'
-                ? { type: 'tool_use', id: cb.id, name: cb.name, input: {} }
-                : cb.type === 'thinking'
-                  ? { type: 'thinking', thinking: cb.thinking }
-                  : cb.type === 'redacted_thinking'
-                    ? { type: 'redacted_thinking', data: cb.data }
-                    : { type: 'text', text: cb.text ?? '' },
-            };
-            break;
-          }
-
-          case 'content_block_delta': {
-            const delta = event.delta;
-            if (delta.type === 'text_delta') {
-              yield { type: 'content_block_delta', index: event.index, delta: { type: 'text_delta', text: delta.text } };
-            } else if (delta.type === 'thinking_delta') {
-              yield { type: 'content_block_delta', index: event.index, delta: { type: 'thinking_delta', thinking: delta.thinking } };
-            } else if (delta.type === 'input_json_delta') {
-              yield { type: 'content_block_delta', index: event.index, delta: { type: 'input_json_delta', partial_json: delta.partial_json } };
-            } else if (delta.type === 'signature_delta') {
-              yield { type: 'content_block_delta', index: event.index, delta: { type: 'signature_delta', signature: delta.signature } };
-            }
-            break;
-          }
-
-          case 'content_block_stop':
-            yield { type: 'content_block_stop', index: event.index };
-            break;
-
-          case 'message_delta':
-            yield {
-              type: 'message_delta',
-              delta: { stop_reason: event.delta?.stop_reason ?? 'end_turn' },
-              usage: { output_tokens: event.usage?.output_tokens ?? 0 },
-            };
-            break;
-
-          case 'message_stop':
-            yield { type: 'message_stop' };
-            break;
-        }
-      }
-    }
-  } finally {
-    if (watchdogTimer) clearTimeout(watchdogTimer);
-    abortSignal?.removeEventListener('abort', onExternalAbort);
-    reader.releaseLock();
-  }
-}
-
-// ─── Non-Streaming Fallback (Claude Code pattern) ──────────────────────────
-
-/**
- * Fallback to non-streaming Anthropic request when the stream hangs
- * (watchdog timeout) or returns empty. Used as a recovery path.
- *
- * Claude Code reference: services/api/claude.ts nonStreamingRequest()
- */
-async function* nonStreamingAnthropicFallback(params: {
-  model: string;
-  apiKey: string;
-  systemPrompt: string;
-  messages: Array<{ role: string; content: any }>;
-  tools: ProviderTool[];
-  maxTokens: number;
-  thinkingBudget?: number;
-}): AsyncGenerator<LLMStreamEvent> {
-  const { model, apiKey, systemPrompt, messages, tools, maxTokens, thinkingBudget } = params;
-
-  const url = 'https://api.anthropic.com/v1/messages';
-
-  const body: any = {
-    model,
-    max_tokens: maxTokens || 8192,
-    stream: false,
-    system: [{ type: 'text', text: systemPrompt, cache_control: { type: 'ephemeral' } }],
-    messages: addCacheBreakpoints(convertToAnthropicMessages(messages)),
-    thinking: { type: 'enabled', budget_tokens: thinkingBudget ?? 4000 },
-  };
-
-  if (tools.length > 0) {
-    const lastIdx = tools.length - 1;
-    body.tools = tools.map((t, i) => ({
-      name: t.name,
-      description: t.description,
-      input_schema: t.input_schema,
-      ...(i === lastIdx ? { cache_control: { type: 'ephemeral' } } : {}),
-    }));
-  }
-
-  let response: Response;
-  try {
-    response = await fetch(url, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-api-key': apiKey,
-        'anthropic-version': '2023-06-01',
-      },
-      body: JSON.stringify(body),
-    });
-  } catch (err: any) {
-    yield { type: 'error', message: `Non-streaming fallback also failed: ${err.message}` };
-    return;
-  }
-
-  if (!response.ok) {
-    const errText = await response.text().catch(() => 'Unknown error');
-    yield { type: 'error', message: `Anthropic API ${response.status} (non-streaming) — ${errText.slice(0, 200)}` };
-    return;
-  }
-
-  const data: any = await response.json().catch(() => null);
-  if (!data) {
-    yield { type: 'error', message: 'Non-streaming fallback: invalid JSON response' };
-    return;
-  }
-
-  // Convert non-streaming response to streaming event sequence
-  yield {
-    type: 'message_start',
-    usage: data.usage ?? null,
-  };
-
-  let blockIdx = 0;
-  for (const block of data.content ?? []) {
-    if (block.type === 'text') {
-      yield {
-        type: 'content_block_start',
-        index: blockIdx,
-        content_block: { type: 'text', text: '' },
-      };
-      yield {
-        type: 'content_block_delta',
-        index: blockIdx,
-        delta: { type: 'text_delta', text: block.text },
-      };
-    } else if (block.type === 'thinking') {
-      yield {
-        type: 'content_block_start',
-        index: blockIdx,
-        content_block: { type: 'thinking', thinking: block.thinking },
-      };
-      yield {
-        type: 'content_block_delta',
-        index: blockIdx,
-        delta: { type: 'thinking_delta', thinking: block.thinking },
-      };
-    } else if (block.type === 'tool_use') {
-      yield {
-        type: 'content_block_start',
-        index: blockIdx,
-        content_block: { type: 'tool_use', id: block.id, name: block.name, input: block.input },
-      };
-    }
-    yield { type: 'content_block_stop', index: blockIdx };
-    blockIdx++;
-  }
-
-  yield {
-    type: 'message_delta',
-    delta: { stop_reason: data.stop_reason ?? 'end_turn' },
-    usage: { output_tokens: data.usage?.output_tokens ?? 0 },
-  };
-  yield { type: 'message_stop' };
-}
-
-// ─── OpenAI-Compatible Streaming ──────────────────────────────────────────
+// ─── OpenAI-Compatible Streaming ────────────────────────────────────────── ──────────────────────────────────────────
 
 async function* streamOpenAICompatible(
   params: LLMParams,
@@ -742,88 +401,6 @@ async function* streamOpenAICompatible(
   yield { type: 'message_stop' };
 }
 
-// ─── Message Conversion Helpers ───────────────────────────────────────────
-
-function convertToAnthropicMessages(
-  msgs: Array<{ role: string; content: any }>,
-): Array<{ role: 'user' | 'assistant'; content: string | any[] }> {
-  const out: Array<{ role: 'user' | 'assistant'; content: string | any[] }> = [];
-
-  for (const m of msgs) {
-    const role = (m.role === 'assistant' ? 'assistant' : 'user') as 'user' | 'assistant';
-    if (typeof m.content === 'string') {
-      out.push({ role, content: m.content });
-    } else if (Array.isArray(m.content)) {
-      out.push({
-        role,
-        content: m.content.map((c: any) => {
-          switch (c.type) {
-            case 'text': return { type: 'text', text: String(c.text ?? '') };
-            case 'image': return { type: 'image', source: c.source };
-            case 'thinking':
-              // Preserve thinking blocks for Anthropic API — required for
-              // subsequent turns when extended thinking is enabled.
-              return { type: 'thinking', thinking: String(c.thinking ?? ''), signature: c.signature ?? '' };
-            case 'tool_use':
-              return { type: 'tool_use', id: String(c.id ?? ''), name: String(c.name ?? ''), input: { ...c.input } };
-            case 'tool_result':
-              return {
-                type: 'tool_result',
-                tool_use_id: String(c.tool_use_id ?? ''),
-                content: String(c.content ?? ''),
-                ...(c.is_error ? { is_error: true } : {}),
-              };
-            default:
-              return { type: 'text', text: JSON.stringify(c) };
-          }
-        }),
-      });
-    } else {
-      out.push({ role, content: String(m.content) });
-    }
-  }
-
-  return out;
-}
-
-// ─── Prompt Caching Helpers (Claude Code pattern) ──────────────────────────
-
-/**
- * Add cache_control breakpoints to the last 2 messages for Anthropic prompt
- * caching. This dramatically reduces input token costs on multi-turn
- * conversations by allowing the API to cache the conversation prefix.
- *
- * Claude Code reference: utils/messages.ts addCacheBreakpoints()
- */
-function addCacheBreakpoints<T extends { role: string; content: any }>(
-  messages: T[],
-): T[] {
-  if (messages.length === 0) return messages;
-
-  const result = messages.map((m) => ({
-    ...m,
-    content: Array.isArray(m.content) ? [...m.content] : m.content,
-  }));
-
-  // Add cache_control to the LAST content block of each of the last 2 messages
-  for (let i = Math.max(0, result.length - 2); i < result.length; i++) {
-    const msg = result[i]!;
-    if (Array.isArray(msg.content) && msg.content.length > 0) {
-      const lastBlock = msg.content[msg.content.length - 1];
-      if (typeof lastBlock === 'object' && lastBlock !== null) {
-        lastBlock.cache_control = { type: 'ephemeral' };
-      }
-    } else if (typeof msg.content === 'string' && msg.content.length > 0) {
-      // Convert string content to array with cache_control
-      msg.content = [
-        { type: 'text', text: msg.content, cache_control: { type: 'ephemeral' } },
-      ] as any;
-    }
-  }
-
-  return result;
-}
-
 function convertToOpenAIMessages(
   msgs: Array<{ role: string; content: any }>,
 ): any[] {
@@ -832,7 +409,7 @@ function convertToOpenAIMessages(
   for (const m of msgs) {
     if (m.role === 'user') {
       if (typeof m.content === 'string') {
-        out.push({ role: 'user', content: m.content });
+        out.push({ role: 'user', content: sanitizeContent(m.content) });
         continue;
       }
       if (Array.isArray(m.content)) {
@@ -843,10 +420,10 @@ function convertToOpenAIMessages(
             toolResults.push({
               role: 'tool',
               tool_call_id: String(c.tool_use_id ?? ''),
-              content: String(c.content ?? ''),
+              content: sanitizeContent(String(c.content ?? '')),
             });
           } else if (c.type === 'text') {
-            contentBlocks.push({ type: 'text', text: String(c.text ?? '') });
+            contentBlocks.push({ type: 'text', text: sanitizeContent(String(c.text ?? '')) });
           } else if (c.type === 'image') {
             contentBlocks.push({
               type: 'image_url',
@@ -863,7 +440,7 @@ function convertToOpenAIMessages(
       }
     } else if (m.role === 'assistant') {
       if (typeof m.content === 'string') {
-        out.push({ role: 'assistant', content: m.content });
+        out.push({ role: 'assistant', content: sanitizeContent(m.content) });
         continue;
       }
       if (Array.isArray(m.content)) {
@@ -872,7 +449,7 @@ function convertToOpenAIMessages(
         const toolCalls: any[] = [];
         for (const c of m.content) {
           if (c.type === 'text') {
-            textParts.push(String(c.text ?? ''));
+            textParts.push(sanitizeContent(String(c.text ?? '')));
           } else if (c.type === 'thinking') {
             // DeepSeek (and other thinking-aware providers) requires
             // reasoning_content to be passed back on subsequent turns.
@@ -892,8 +469,7 @@ function convertToOpenAIMessages(
         }
         const msg: any = { role: 'assistant' };
         if (textParts.length > 0) msg.content = textParts.join('');
-        // Pass reasoning_content back to the API (required by DeepSeek thinking mode).
-        // This mirrors how Anthropic requires thinking blocks in subsequent requests.
+        // Pass reasoning_content back to the API (required by DeepSeek).
         if (thinkingParts.length > 0) msg.reasoning_content = thinkingParts.join('');
         if (toolCalls.length > 0) msg.tool_calls = toolCalls;
 

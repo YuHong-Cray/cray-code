@@ -19,13 +19,6 @@ export const DEFAULT_CONFIG = {
 };
 // ─── Known Providers ──────────────────────────────────────────────────
 export const KNOWN_PROVIDERS = {
-    anthropic: {
-        label: 'Anthropic (Claude)',
-        models: ['claude-sonnet-4-6', 'claude-opus-4-7', 'claude-haiku-4-5-20251001'],
-        defaultBaseUrl: '',
-        needsApiKey: true,
-        needsBaseUrl: false,
-    },
     openai: {
         label: 'OpenAI (GPT-4o)',
         models: ['gpt-4o', 'gpt-4o-mini', 'gpt-4-turbo', 'o3-mini'],
@@ -42,7 +35,7 @@ export const KNOWN_PROVIDERS = {
     },
     openrouter: {
         label: 'OpenRouter',
-        models: ['anthropic/claude-sonnet-4', 'openai/gpt-4o', 'google/gemini-2.5-pro', 'meta-llama/llama-4-maverick'],
+        models: ['openai/gpt-4o', 'google/gemini-2.5-pro', 'meta-llama/llama-4-maverick'],
         defaultBaseUrl: 'https://openrouter.ai/api/v1',
         needsApiKey: true,
         needsBaseUrl: false,
@@ -72,7 +65,7 @@ function getConfigPath(cwd) {
 function ensureConfigDir() {
     const crayDir = join(homedir(), '.cray');
     if (!existsSync(crayDir)) {
-        mkdirSync(crayDir, { recursive: true });
+        mkdirSync(crayDir, { recursive: true, mode: 0o700 });
     }
 }
 // ─── Read/Write ───────────────────────────────────────────────────────
@@ -95,7 +88,7 @@ export function loadConfig(cwd) {
 export function saveConfig(config) {
     ensureConfigDir();
     const configPath = getConfigPath();
-    writeFileSync(configPath, JSON.stringify(config, null, 2), 'utf-8');
+    writeFileSync(configPath, JSON.stringify(config, null, 2), { encoding: 'utf-8', mode: 0o600 });
 }
 /** Check if setup has been completed */
 export function isSetupComplete(cwd) {

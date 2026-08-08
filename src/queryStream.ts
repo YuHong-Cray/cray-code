@@ -25,6 +25,7 @@ import type {
 } from './types/events.js';
 import { buildToolPool } from './tools.js';
 import { hasPermissionsToUseTool } from './services/permissions.js';
+import { sanitizeContent } from './utils/contentSanitizer.js';
 
 // ─── Constants ─────────────────────────────────────────────────────
 
@@ -44,7 +45,7 @@ const MAX_API_RETRIES = 3;
 const DEFAULT_MAX_TURNS = 200;
 
 /** Hard cap on total output tokens before forced exit */
-const MAX_TOTAL_OUTPUT_TOKENS = 100_000;
+const MAX_TOTAL_OUTPUT_TOKENS = 500_000;
 
 /** Consecutive empty-response turns before forced exit (diminishing returns) */
 const MAX_LOW_OUTPUT_TURNS = 3;
@@ -112,6 +113,35 @@ function truncateResult(content: string, maxChars = MAX_TOOL_RESULT_CHARS): stri
   return content.slice(0, maxChars) + `\n... [${content.length - maxChars} more chars truncated]`;
 }
 
+/**
+ * Compact tool results and text blocks before each API call.
+ * Keeps the last COMPACT_KEEP_LAST entries at full resolution;
+ * older entries have their tool results truncated to COMPACT_MAX_OLD_RESULT
+ * and recent entries to COMPACT_MAX_RESULT.
+ */
+const COMPACT_KEEP_LAST = 10;
+const COMPACT_MAX_RESULT = 1500;
+const COMPACT_MAX_OLD_RESULT = 800;
+
+function compactConversation(conv: Array<{ role: string; content: any }>): void {
+  const cutoff = Math.max(0, conv.length - COMPACT_KEEP_LAST);
+  for (let i = 0; i < conv.length; i++) {
+    const entry = conv[i]!;
+    if (!Array.isArray(entry.content)) continue;
+    const isOld = i < cutoff;
+    const maxLen = isOld ? COMPACT_MAX_OLD_RESULT : COMPACT_MAX_RESULT;
+
+    for (const b of entry.content) {
+      if (b.type === 'tool_result' && typeof b.content === 'string' && b.content.length > maxLen) {
+        b.content = b.content.slice(0, maxLen) + '\n... [truncated for context]';
+      }
+      if (b.type === 'text' && typeof b.text === 'string' && b.text.length > maxLen * 2) {
+        b.text = b.text.slice(0, maxLen * 2) + '\n... [truncated for context]';
+      }
+    }
+  }
+}
+
 /** Build a compact summary from early conversation turns */
 function buildCompactSummary(conv: Array<{ role: string; content: any }>, keepIdx: number): string {
   const early = conv.slice(0, keepIdx);
@@ -149,7 +179,7 @@ export async function* queryStream(
 
   /** Yield a done event with elapsed time pre-populated */
   function doneEvent(turns: number = 0): import('./types/events.js').DoneEvent {
-    return { type: 'done', messages, totalTurns: turns, elapsedMs: Date.now() - startTime } as import('./types/events.js').DoneEvent;
+    return { type: 'done', messages, totalTurns: turns, elapsedMs: Date.now() - startTime, totalInputTokens: totalIn, totalOutputTokens: totalOut } as import('./types/events.js').DoneEvent;
   }
 
   if (!apiKey && provider !== 'ollama') {
@@ -171,7 +201,7 @@ export async function* queryStream(
   const maxTurns = input.maxTurns ?? DEFAULT_MAX_TURNS;
   let totalIn = 0, totalOut = 0, tc = 0, allowAll = false, workToolsUsed = false, verified = false;
   let verifyTurns = 0; // tool-calling rounds during verification (prevent infinite loop)
-  let compacted = false;
+  let compactedCount = 0; // number of times compaction has run — can fire 3× max
   let prevPlanMode = false; // track plan mode transitions
   let lowOutputStreak = 0; // consecutive turns with tiny output (diminishing returns)
   let thinkingStartMs = 0; // wall-clock time when thinking started (for accurate elapsed)
@@ -228,19 +258,24 @@ export async function* queryStream(
       break;
     }
 
+    // ── Per-call tool result truncation ──
+    // Shrink oversized tool_results before sending to API (saves tokens on every turn).
+    compactConversation(conversation);
+
     // ── Auto-compaction check before API call (Claude Code pattern) ──
+    // Re-compacts up to 3 times as the conversation grows again after each pass.
     const estTokens = estimateConvTokens(conversation);
-    if (!compacted && estTokens > AUTO_COMPACT_THRESHOLD && conversation.length > 16) {
+    if (compactedCount < 3 && estTokens > AUTO_COMPACT_THRESHOLD && conversation.length > 16) {
       const keepIdx = Math.max(conversation.length - 8, 4);
       const compactMsg = buildCompactSummary(conversation, keepIdx);
       conversation.splice(0, keepIdx, {
         role: 'user',
         content: compactMsg,
       });
-      compacted = true;
+      compactedCount++;
       const saved = estTokens - estimateConvTokens(conversation);
       yield { type: 'compact_done' as any, savedTokens: saved } as any;
-      context.logDebug(`[Compact] saved ~${saved} tokens, conversation now ${conversation.length} messages`);
+      context.logDebug(`[Compact #${compactedCount}] saved ~${saved} tokens, conversation now ${conversation.length} messages`);
     }
 
     // ── Unbounded turns for long tasks ──────────────────────────
@@ -340,18 +375,11 @@ export async function* queryStream(
         verified = true;
         const verifyMsg = [
           '(Verification step)',
-          'You just made changes. Verify your work using tools before concluding:',
-          '  - Re-read changed files to confirm edits are correct',
-          '  - Run terminal commands to check imports (e.g. python -c "import pygame")',
-          '',
-          'IMPORTANT: Do NOT run GUI apps, games, or anything that opens a window.',
-          'Only run terminal-based checks like python -c imports and file reads.',
-          '',
-          'IMPORTANT: After verification, CLEAN UP any temporary test files you created',
-          'during this step (e.g., check_*.py, test_*.py, verify_*.py). Delete them using',
-          'rm/remove commands. Do NOT leave test artifacts on disk.',
-          '',
-          'If issues found, fix them immediately. Then confirm and present the result.',
+          'Quickly verify your changes:',
+          '  - Run terminal checks (imports, syntax). Do NOT re-read files.',
+          '  - Clean up any temporary test files.',
+          '  - Then summarize what was done and present the result.',
+          'Keep it short — one or two checks max.',
         ].join('\n');
         conversation.push({ role: 'user', content: verifyMsg });
         messages.push({
@@ -495,16 +523,26 @@ export async function* queryStream(
             }
           }
         }
-        // Apply contextModifier
+        // Apply contextModifier (safe merge: prevent __proto__ / constructor pollution)
         if (r.contextModifier) {
           const modified = r.contextModifier(context);
-          Object.assign(context.permissionContext, modified.permissionContext);
+          // Sanitize to prevent prototype pollution
+          const sanitize = (obj: any) => {
+            if (!obj || typeof obj !== 'object') return obj;
+            const clean = Array.isArray(obj) ? [] : {};
+            for (const key of Object.keys(obj)) {
+              if (key === '__proto__' || key === 'constructor' || key === 'prototype') continue;
+              (clean as any)[key] = obj[key];
+            }
+            return clean;
+          };
+          Object.assign(context.permissionContext, sanitize(modified.permissionContext));
           if (modified.permissionContext !== context.permissionContext) {
             toolPool = buildToolPool(modified.permissionContext);
             providerTools = convTools(toolPool);
           }
           if (modified.modelConfig !== context.modelConfig) {
-            Object.assign(context.modelConfig, modified.modelConfig);
+            Object.assign(context.modelConfig, sanitize(modified.modelConfig));
           }
           if (modified.planMode !== undefined) {
             context.planMode = modified.planMode;
@@ -592,116 +630,12 @@ interface LLMStreamIn {
 
 async function callLLMStreaming(i: LLMStreamIn) {
   switch (i.provider) {
-    case 'anthropic': return callA(i);
     case 'ollama': return callO({ ...i, baseUrl: i.baseUrl || 'http://localhost:11434/v1' });
     case 'openai': return callO({ ...i, baseUrl: i.baseUrl || 'https://api.openai.com/v1' });
     case 'openrouter': return callO({ ...i, baseUrl: i.baseUrl || 'https://openrouter.ai/api/v1' });
     case 'deepseek': return callO({ ...i, baseUrl: i.baseUrl || 'https://api.deepseek.com/v1' });
     default: return callO(i);
   }
-}
-
-// ─── Anthropic streaming ────────────────────────────────────────────────
-
-async function callA(i: LLMStreamIn) {
-  const { model, apiKey, systemPrompt, messages, tools, maxTokens, abortSignal, cb, turnNumber } = i;
-  const body: any = {
-    model,
-    max_tokens: maxTokens || 8192,
-    stream: true,
-    system: systemPrompt,
-    messages: convAnt(messages),
-    thinking: { type: 'enabled', budget_tokens: 4000 },
-  };
-  if (tools.length) {
-    body.tools = tools.map((t: any) => ({
-      name: t.name,
-      description: t.description,
-      input_schema: t.input_schema,
-    }));
-  }
-
-  const res = await fetch('https://api.anthropic.com/v1/messages', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'x-api-key': apiKey,
-      'anthropic-version': '2023-06-01',
-    },
-    body: JSON.stringify(body),
-    signal: abortSignal,
-  });
-
-  if (!res.ok) throw new Error(`API ${res.status}: ${(await res.text()).slice(0, 300)}`);
-
-  const reader = res.body?.getReader();
-  if (!reader) throw new Error('No stream');
-
-  const d = new TextDecoder();
-  const tp: string[] = [], hp: string[] = [], tcs: ToolUseContent[] = [];
-  const tbuf = new Map<string, { name: string; input: string }>();
-  let it = 0, ot = 0, sr = 'end_turn', b = '';
-
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    b += d.decode(value, { stream: true });
-    const ls = b.split('\n');
-    b = ls.pop() || '';
-    for (const l of ls) {
-      if (!l.startsWith('data: ')) continue;
-      const js = l.slice(6).trim();
-      if (!js || js === '[DONE]') continue;
-      let e: any;
-      try { e = JSON.parse(js); } catch { continue; }
-      switch (e.type) {
-        case 'message_start':
-          it = e.message?.usage?.input_tokens ?? 0;
-          break;
-        case 'content_block_start':
-          if (e.content_block?.type === 'tool_use') {
-            tbuf.set(e.content_block.id, { name: e.content_block.name, input: '' });
-          }
-          break;
-        case 'content_block_delta':
-          if (e.delta?.type === 'text_delta') {
-            tp.push(e.delta.text);
-            cb.onText(e.delta.text, turnNumber);
-          } else if (e.delta?.type === 'thinking_delta') {
-            hp.push(e.delta.thinking);
-            cb.onThinking(e.delta.thinking, turnNumber);
-          } else if (e.delta?.type === 'input_json_delta') {
-            const bb = tbuf.get(e.index);
-            if (bb) bb.input += e.delta.partial_json;
-          }
-          break;
-        case 'content_block_stop': {
-          const bb = tbuf.get(e.index);
-          if (bb) {
-            try {
-              tcs.push({ type: 'tool_use', id: e.index, name: bb.name, input: JSON.parse(bb.input) });
-            } catch {
-              tcs.push({ type: 'tool_use', id: e.index, name: bb.name, input: { raw: bb.input } });
-            }
-            tbuf.delete(e.index);
-          }
-          break;
-        }
-        case 'message_delta':
-          ot = e.usage?.output_tokens ?? ot;
-          sr = e.delta?.stop_reason ?? sr;
-          break;
-      }
-    }
-  }
-
-  return {
-    text: tp.join('') || null,
-    thinking: hp.join('') || null,
-    toolCalls: tcs.length > 0 ? tcs : null,
-    usage: { inputTokens: it, outputTokens: ot },
-    stopReason: sr,
-  };
 }
 
 // ─── OpenAI-compatible streaming ────────────────────────────────────────
@@ -930,49 +864,27 @@ function convTools(tp: ToolDef<any, any>[]) {
   }));
 }
 
-function convAnt(msgs: any[]) {
-  return msgs.map((m) => {
-    const role = m.role === 'assistant' ? 'assistant' : 'user';
-    if (typeof m.content === 'string') return { role, content: m.content };
-    if (Array.isArray(m.content)) {
-      return {
-        role,
-        content: m.content.map((c: any) => {
-          switch (c.type) {
-            case 'text': return { type: 'text', text: String(c.text ?? '') };
-            case 'image': return { type: 'image', source: c.source };
-            case 'tool_use': return { type: 'tool_use', id: String(c.id ?? ''), name: String(c.name ?? ''), input: { ...c.input } };
-            case 'tool_result': return { type: 'tool_result', tool_use_id: String(c.tool_use_id ?? ''), content: String(c.content ?? '') };
-            default: return { type: 'text', text: JSON.stringify(c) };
-          }
-        }),
-      };
-    }
-    return { role, content: String(m.content) };
-  });
-}
-
 function convOAI(msgs: any[]): any[] {
   const out: any[] = [];
   for (const m of msgs) {
     if (m.role === 'user') {
-      if (typeof m.content === 'string') { out.push({ role: 'user', content: m.content }); continue; }
+      if (typeof m.content === 'string') { out.push({ role: 'user', content: sanitizeContent(m.content) }); continue; }
       if (Array.isArray(m.content)) {
         const tls: any[] = [], blks: any[] = [];
         for (const c of m.content) {
-          if (c.type === 'tool_result') tls.push({ role: 'tool', tool_call_id: String(c.tool_use_id ?? ''), content: String(c.content ?? '') });
-          else if (c.type === 'text') blks.push({ type: 'text', text: String(c.text ?? '') });
+          if (c.type === 'tool_result') tls.push({ role: 'tool', tool_call_id: String(c.tool_use_id ?? ''), content: sanitizeContent(String(c.content ?? '')) });
+          else if (c.type === 'text') blks.push({ type: 'text', text: sanitizeContent(String(c.text ?? '')) });
           else if (c.type === 'image') blks.push({ type: 'image_url', image_url: { url: `data:${c.source.media_type};base64,${c.source.data}` } });
         }
         if (tls.length) out.push(...tls);
         if (blks.length) out.push({ role: 'user', content: blks });
       }
     } else if (m.role === 'assistant') {
-      if (typeof m.content === 'string') { out.push({ role: 'assistant', content: m.content }); continue; }
+      if (typeof m.content === 'string') { out.push({ role: 'assistant', content: sanitizeContent(m.content) }); continue; }
       if (Array.isArray(m.content)) {
         const txt: string[] = [], tcs: any[] = [];
         for (const c of m.content) {
-          if (c.type === 'text') txt.push(String(c.text ?? ''));
+          if (c.type === 'text') txt.push(sanitizeContent(String(c.text ?? '')));
           else if (c.type === 'tool_use') tcs.push({ id: String(c.id ?? ''), type: 'function', function: { name: String(c.name ?? ''), arguments: JSON.stringify(c.input ?? {}) } });
         }
         const msg: any = { role: 'assistant' };

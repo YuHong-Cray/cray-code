@@ -225,8 +225,8 @@ export function flushSessionStorageSync() {
             const p = getSessionPath(cwd, sessionId);
             const dir = dirname(p);
             if (!existsSync(dir))
-                mkdirSync(dir, { recursive: true });
-            appendFileSync(p, line + '\n');
+                mkdirSync(dir, { recursive: true, mode: 0o700 });
+            appendFileSync(p, line + '\n', { mode: 0o600 });
         }
         catch { /* best-effort */ }
     }
@@ -318,8 +318,8 @@ export function saveLastSessionSync(info) {
     try {
         const dir = dirname(LAST_SESSION_FILE);
         if (!existsSync(dir))
-            mkdirSync(dir, { recursive: true });
-        writeFileSync(LAST_SESSION_FILE, JSON.stringify(info, null, 2), 'utf-8');
+            mkdirSync(dir, { recursive: true, mode: 0o700 });
+        writeFileSync(LAST_SESSION_FILE, JSON.stringify(info, null, 2), { encoding: 'utf-8', mode: 0o600 });
     }
     catch { /* best-effort */ }
 }

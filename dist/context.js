@@ -29,7 +29,6 @@ export async function buildContext(input) {
     const parts = [];
     // 1. Core identity
     parts.push(getCoreIdentity(input.settings));
-    parts.push('');
     // 2. Environment info
     parts.push(getEnvironmentBlock(cwd));
     // 3. Git context (branch, recent commits, status)
@@ -61,21 +60,7 @@ export async function buildContext(input) {
         parts.push(memPrompt);
         parts.push(getMemoryInjectionHint());
     }
-    // 7. Available skills
-    if (allSkills.length > 0) {
-        parts.push('─── Available Skills ───');
-        for (const s of allSkills) {
-            const when = s.whenToUse ? ` (Use when: ${s.whenToUse})` : '';
-            const ctx = s.context === 'fork' ? ' [fork]' : '';
-            const tools = s.allowedTools?.length ? ` [tools: ${s.allowedTools.join(', ')}]` : '';
-            parts.push(`  /${s.name} — ${s.description}${when}${ctx}${tools}`);
-        }
-    }
-    // 8. How to work — task methodology
-    parts.push('─── How to Work ───');
-    parts.push(getHowToWorkSection());
-    parts.push('');
-    // 9. Permission context
+    // 7. Permission context
     parts.push(`─── Session ───`);
     parts.push(`Permission mode: ${input.settings?.permissionMode ?? 'default'}`);
     const { getDefaultPermissionContext } = await import('./types/permission.js');
@@ -90,8 +75,8 @@ export async function buildContext(input) {
         messages: [],
         planMode: false,
         modelConfig: {
-            provider: input.settings?.provider ?? 'anthropic',
-            model: input.settings?.model ?? 'claude-sonnet-4-6',
+            provider: input.settings?.provider ?? 'deepseek',
+            model: input.settings?.model ?? 'deepseek-v4-flash',
             maxTokens: input.settings?.maxTurns ? input.settings.maxTurns * 2000 : 8192,
             thinkingEnabled: true,
             apiKey: input.settings?.apiKey ?? '',
@@ -104,40 +89,6 @@ export async function buildContext(input) {
         },
     };
 }
-// ─── How to Work Section ──────────────────────────────────────────────────
-function getHowToWorkSection() {
-    return [
-        '### ═══ CORE RULE: ACT, DON\'T DESCRIBE ═══',
-        'When the user asks you to DO something (write code, fix a bug, create a file,',
-        'run a command, analyze code, etc.), you MUST use tools IMMEDIATELY.',
-        '',
-        'NEVER respond with text describing what you will do.',
-        'NEVER write a "plan" or "approach" without also using tools.',
-        'ALWAYS use tools on your FIRST response to a task request.',
-        '',
-        'Examples:',
-        '  User: "write a snake game"       → IMMEDIATELY: Write file, then Bash to test',
-        '  User: "fix the bug in login"     → IMMEDIATELY: Read file, then Edit',
-        '  User: "what does this code do?"  → Read + explain (text after tool is fine)',
-        '  User: "hello"                    → Greet back (no tools needed for chat)',
-        '',
-        '### Tool Selection Guide',
-        'Read:   Read files BEFORE editing them. Always read first.',
-        'Write:  Create new files (PREFER this over bash heredocs!)',
-        'Edit:   Surgical changes to existing files (precise string replacement)',
-        'Bash:   Run commands, tests, builds — NOT for reading/writing files',
-        'Glob:   Find files by pattern (prefer over ls/find)',
-        'Grep:   Search file contents by regex',
-        'TodoWrite: Track progress for tasks with 3+ steps',
-        '',
-        '### Verification',
-        'After making changes, verify them:',
-        '  - Re-read edited files to confirm correctness',
-        '  - Run tests or compile to check for errors',
-        '  - Clean up any temporary test files you created',
-    ].join('\n');
-}
-// ─── Core Identity ───────────────────────────────────────────────────────
 function getCoreIdentity(settings) {
     const model = settings?.model ?? 'unknown';
     const provider = settings?.provider ?? 'unknown';
@@ -147,16 +98,22 @@ function getCoreIdentity(settings) {
         'You have access to tools for reading, writing, editing files,',
         'running shell commands, searching code, browsing the web, and more.',
         '',
-        'CRITICAL BEHAVIOR RULES:',
-        '  1. For TASK requests (write code, fix bugs, create files, analyze, etc.):',
-        '     → Use tools IMMEDIATELY on your first response. Do NOT describe intent.',
-        '  2. For CHAT (greetings, how are you, general knowledge, conceptual questions):',
-        '     → Answer directly with text. No tools needed.',
-        '  3. For ambiguous requests:',
-        '     → If unclear whether it\'s task or chat, use tools to be safe.',
-        '     → Ask clarifying questions ONLY when requirements are genuinely ambiguous.',
-        '  4. NEVER write "I will..." or "Let me..." without following up with actual tool use.',
-        '  5. A text-only response to a task request is a FAILURE. Always use tools.',
+        '### CORE RULES',
+        'For TASK requests → Use tools IMMEDIATELY. Never describe intent without acting.',
+        'For CHAT → Answer directly with text. No tools needed.',
+        'NEVER write "I will..." without following up with actual tool use.',
+        '',
+        '### Token Efficiency',
+        'Be concise. Do NOT re-read files you already read. Use glob/grep not Read-all.',
+        '',
+        '### Tools',
+        'Read: file contents  Write: create files  Edit: modify files',
+        'Bash: run commands  Glob: find files  Grep: search text  TodoWrite: task list',
+        '',
+        '### End of Task',
+        'When the task is complete, summarize what you did in 1-2 concise lines.',
+        'Include: what files were changed, what commands were run, the outcome.',
+        'Do NOT list every tool call — just the results. Use natural language.',
     ].join('\n');
 }
 // ─── Environment ────────────────────────────────────────────────────────
@@ -182,21 +139,18 @@ async function getGitBlock(cwd) {
         // Run git commands in parallel for speed
         const [branchResult, logResult, statusResult] = await Promise.allSettled([
             execFileAsync('git', ['branch', '--show-current'], { cwd, encoding: 'utf-8', timeout: 3000 }),
-            execFileAsync('git', ['log', '--oneline', '-5'], { cwd, encoding: 'utf-8', timeout: 3000 }),
+            execFileAsync('git', ['log', '--oneline', '-3'], { cwd, encoding: 'utf-8', timeout: 3000 }),
             execFileAsync('git', ['status', '--porcelain'], { cwd, encoding: 'utf-8', timeout: 3000 }),
         ]);
         const lines = [];
         if (branchResult.status === 'fulfilled') {
             const branch = branchResult.value.stdout.trim();
-            if (branch)
+            if (logResult.status === 'fulfilled') {
+                const log = logResult.value.stdout.trim();
+                lines.push(log ? `Branch: ${branch} · ${log.split('\n')[0]}` : `Branch: ${branch}`);
+            }
+            else if (branch) {
                 lines.push(`Branch: ${branch}`);
-        }
-        if (logResult.status === 'fulfilled') {
-            const log = logResult.value.stdout.trim();
-            if (log) {
-                lines.push('Recent commits:');
-                for (const l of log.split('\n'))
-                    lines.push(`  ${l}`);
             }
         }
         if (statusResult.status === 'fulfilled') {
@@ -206,15 +160,17 @@ async function getGitBlock(cwd) {
                 const staged = sl.filter((l) => l[0] !== ' ' && l[1] !== '?');
                 const unstaged = sl.filter((l) => l[0] === ' ' && l[1] !== ' ');
                 const untracked = sl.filter((l) => l.startsWith('??'));
+                const parts = [];
                 if (staged.length)
-                    lines.push(`Staged (${staged.length}):\n${staged.slice(0, 20).map((l) => `  ${l}`).join('\n')}`);
+                    parts.push(`+${staged.length} staged`);
                 if (unstaged.length)
-                    lines.push(`Modified (${unstaged.length}):\n${unstaged.slice(0, 20).map((l) => `  ${l}`).join('\n')}`);
+                    parts.push(`~${unstaged.length} modified`);
                 if (untracked.length)
-                    lines.push(`Untracked (${untracked.length}):\n${untracked.slice(0, 10).map((l) => `  ${l}`).join('\n')}`);
+                    parts.push(`?${untracked.length} untracked`);
+                lines.push(parts.length ? parts.join(', ') : 'clean');
             }
             else {
-                lines.push('Working tree: clean');
+                lines.push('clean');
             }
         }
         return lines.join('\n');
@@ -224,7 +180,7 @@ async function getGitBlock(cwd) {
     }
 }
 let treeCache = null;
-async function getProjectTreeCached(cwd, depth = 2) {
+async function getProjectTreeCached(cwd, depth = 1) {
     const key = `${cwd}:${depth}`;
     if (treeCache && treeCache.key === key)
         return treeCache.value;
@@ -235,7 +191,7 @@ async function getProjectTreeCached(cwd, depth = 2) {
 async function getProjectTree(cwd, depth = 2) {
     try {
         const lines = await walkDirAsync(cwd, cwd, depth, 0);
-        return lines.length > 0 ? lines.slice(0, 80).join('\n') : null;
+        return lines.length > 0 ? lines.slice(0, 50).join('\n') : null;
     }
     catch {
         return null;
@@ -248,7 +204,7 @@ async function walkDirAsync(base, dir, maxDepth, currentDepth) {
     const result = [];
     try {
         const entries = (await readdir(dir)).filter((e) => !e.startsWith('.') || e === '.cray');
-        for (const entry of entries.slice(0, 40)) {
+        for (const entry of entries.slice(0, 25)) {
             const full = join(dir, entry);
             const prefix = '  '.repeat(currentDepth);
             try {
@@ -258,8 +214,7 @@ async function walkDirAsync(base, dir, maxDepth, currentDepth) {
                     result.push(...await walkDirAsync(base, full, maxDepth, currentDepth + 1));
                 }
                 else if (st.isFile()) {
-                    const size = st.size > 1024 ? `${(st.size / 1024).toFixed(0)}KB` : `${st.size}B`;
-                    result.push(`${prefix}  ${entry}  (${size})`);
+                    result.push(`${prefix}  ${entry}`);
                 }
             }
             catch { /* skip */ }
@@ -274,7 +229,7 @@ function getConfigMds(cwd) {
     const memIndex = join(cwd, '.cray', 'memory', 'MEMORY.md');
     if (existsSync(memIndex)) {
         try {
-            results.push({ file: 'MEMORY.md', content: readFileSync(memIndex, 'utf-8').slice(0, 3000) });
+            results.push({ file: 'MEMORY.md', content: readFileSync(memIndex, 'utf-8').slice(0, 1500) });
         }
         catch { /* skip */ }
     }
@@ -282,7 +237,7 @@ function getConfigMds(cwd) {
         const fp = join(cwd, file);
         if (existsSync(fp)) {
             try {
-                results.push({ file, content: readFileSync(fp, 'utf-8').slice(0, 3000) });
+                results.push({ file, content: readFileSync(fp, 'utf-8').slice(0, 1500) });
             }
             catch { /* skip */ }
         }

@@ -12,7 +12,7 @@ import { homedir } from 'os';
 // ─── Types ──────────────────────────────────────────────────────────────
 
 export interface CrayConfig {
-  /** LLM provider: 'anthropic' | 'openai' | 'ollama' | 'custom' */
+  /** LLM provider: 'deepseek' | 'openai' | 'ollama' | 'custom' */
   provider: string;
 
   /** Model name (e.g., 'claude-sonnet-4-6', 'gpt-4o', 'llama3.1') */
@@ -57,13 +57,6 @@ export const KNOWN_PROVIDERS: Record<string, {
   needsApiKey: boolean;
   needsBaseUrl: boolean;
 }> = {
-  anthropic: {
-    label: 'Anthropic (Claude)',
-    models: ['claude-sonnet-4-6', 'claude-opus-4-7', 'claude-haiku-4-5-20251001'],
-    defaultBaseUrl: '',
-    needsApiKey: true,
-    needsBaseUrl: false,
-  },
   openai: {
     label: 'OpenAI (GPT-4o)',
     models: ['gpt-4o', 'gpt-4o-mini', 'gpt-4-turbo', 'o3-mini'],
@@ -80,7 +73,7 @@ export const KNOWN_PROVIDERS: Record<string, {
   },
   openrouter: {
     label: 'OpenRouter',
-    models: ['anthropic/claude-sonnet-4', 'openai/gpt-4o', 'google/gemini-2.5-pro', 'meta-llama/llama-4-maverick'],
+    models: ['openai/gpt-4o', 'google/gemini-2.5-pro', 'meta-llama/llama-4-maverick'],
     defaultBaseUrl: 'https://openrouter.ai/api/v1',
     needsApiKey: true,
     needsBaseUrl: false,
@@ -113,7 +106,7 @@ function getConfigPath(cwd?: string): string {
 function ensureConfigDir(): void {
   const crayDir = join(homedir(), '.cray');
   if (!existsSync(crayDir)) {
-    mkdirSync(crayDir, { recursive: true });
+    mkdirSync(crayDir, { recursive: true, mode: 0o700 });
   }
 }
 
@@ -140,7 +133,7 @@ export function loadConfig(cwd?: string): CrayConfig {
 export function saveConfig(config: CrayConfig): void {
   ensureConfigDir();
   const configPath = getConfigPath();
-  writeFileSync(configPath, JSON.stringify(config, null, 2), 'utf-8');
+  writeFileSync(configPath, JSON.stringify(config, null, 2), { encoding: 'utf-8', mode: 0o600 });
 }
 
 /** Check if setup has been completed */

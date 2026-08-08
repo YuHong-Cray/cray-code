@@ -5,6 +5,7 @@
  * prompt context for cache reuse. Used by /btw side questions.
  * Supports web_search and web_fetch tools for information lookup.
  */
+import { sanitizeContent } from './contentSanitizer.js';
 let lastCacheSafeParams = null;
 export function getLastCacheSafeParams() {
     return lastCacheSafeParams;
@@ -16,30 +17,7 @@ export function setLastCacheSafeParams(params) {
  * Build minimal tool schemas for the fork agent's API call.
  * Only web_search and web_fetch are exposed.
  */
-function getForkToolSchemas(provider) {
-    if (provider === 'anthropic') {
-        return [
-            {
-                name: 'web_search',
-                description: 'Search the web for information. Returns a list of search results with titles, URLs, and snippets.',
-                input_schema: {
-                    type: 'object',
-                    properties: { query: { type: 'string', description: 'Search query' } },
-                    required: ['query'],
-                },
-            },
-            {
-                name: 'web_fetch',
-                description: 'Fetch and read the content of a web page. Returns the page content as markdown.',
-                input_schema: {
-                    type: 'object',
-                    properties: { url: { type: 'string', description: 'URL to fetch' } },
-                    required: ['url'],
-                },
-            },
-        ];
-    }
-    // OpenAI-compatible format
+function getForkToolSchemas(_provider) {
     return [
         {
             type: 'function',
@@ -115,11 +93,11 @@ export async function runForkedAgent(input) {
                 ? m.content
                 : m.content.map((c) => {
                     if (c.type === 'text')
-                        return { type: 'text', text: c.text };
+                        return { type: 'text', text: sanitizeContent(String(c.text ?? '')) };
                     if (c.type === 'tool_use')
                         return { type: 'tool_use', id: c.id, name: c.name, input: c.input };
                     if (c.type === 'tool_result')
-                        return { type: 'tool_result', tool_use_id: c.tool_use_id, content: c.content };
+                        return { type: 'tool_result', tool_use_id: c.tool_use_id, content: sanitizeContent(String(c.content ?? '')) };
                     return { type: 'text', text: JSON.stringify(c) };
                 }),
         })),
@@ -224,12 +202,9 @@ export async function runForkedAgent(input) {
     };
 }
 async function callLLMForked(input) {
-    const { provider, model, apiKey, systemPrompt, messages, tools, maxTokens, abortSignal } = input;
-    const baseUrl = input.baseUrl || getDefaultBaseUrl(provider);
-    if (provider === 'anthropic') {
-        return callAnthropicForked({ model, apiKey, systemPrompt, messages, tools, maxTokens, abortSignal });
-    }
-    return callOpenAIForked({ model, apiKey, baseUrl, systemPrompt, messages, tools, maxTokens, abortSignal });
+    const { provider, model, apiKey, baseUrl, systemPrompt, messages, tools, maxTokens, abortSignal } = input;
+    const effectiveBaseUrl = baseUrl || getDefaultBaseUrl(provider);
+    return callOpenAIForked({ model, apiKey, baseUrl: effectiveBaseUrl, systemPrompt, messages, tools, maxTokens, abortSignal });
 }
 function getDefaultBaseUrl(provider) {
     switch (provider) {
@@ -240,78 +215,21 @@ function getDefaultBaseUrl(provider) {
         default: return '';
     }
 }
-async function callAnthropicForked(input) {
-    const { model, apiKey, systemPrompt, messages, tools, maxTokens, abortSignal } = input;
-    const antMessages = messages.map((m) => {
-        const role = m.role === 'assistant' ? 'assistant' : 'user';
-        if (typeof m.content === 'string')
-            return { role, content: m.content };
-        if (Array.isArray(m.content)) {
-            return {
-                role,
-                content: m.content.map((c) => {
-                    switch (c.type) {
-                        case 'text': return { type: 'text', text: String(c.text ?? '') };
-                        case 'tool_use': return { type: 'tool_use', id: String(c.id ?? ''), name: String(c.name ?? ''), input: c.input ?? {} };
-                        case 'tool_result': return { type: 'tool_result', tool_use_id: String(c.tool_use_id ?? ''), content: String(c.content ?? '') };
-                        default: return { type: 'text', text: JSON.stringify(c) };
-                    }
-                }),
-            };
-        }
-        return { role, content: String(m.content) };
-    });
-    const body = {
-        model,
-        max_tokens: maxTokens || 4096,
-        system: systemPrompt,
-        messages: antMessages,
-    };
-    if (tools.length > 0)
-        body.tools = tools;
-    const res = await fetch('https://api.anthropic.com/v1/messages', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'x-api-key': apiKey, 'anthropic-version': '2023-06-01' },
-        body: JSON.stringify(body),
-        signal: abortSignal,
-    });
-    if (!res.ok)
-        throw new Error(`API ${res.status}: ${(await res.text()).slice(0, 300)}`);
-    const data = await res.json();
-    const textParts = [];
-    const thinkingParts = [];
-    const toolCalls = [];
-    for (const block of data.content) {
-        if (block.type === 'text')
-            textParts.push(block.text);
-        else if (block.type === 'thinking')
-            thinkingParts.push(block.thinking);
-        else if (block.type === 'tool_use') {
-            toolCalls.push({ type: 'tool_use', id: block.id, name: block.name, input: block.input });
-        }
-    }
-    return {
-        text: textParts.join('') || null,
-        thinking: thinkingParts.length > 0 ? thinkingParts.join('\n') : null,
-        toolCalls: toolCalls.length > 0 ? toolCalls : null,
-        usage: { inputTokens: data.usage?.input_tokens ?? 0, outputTokens: data.usage?.output_tokens ?? 0 },
-    };
-}
 async function callOpenAIForked(input) {
     const { model, apiKey, baseUrl, systemPrompt, messages, tools, maxTokens, abortSignal } = input;
     const url = `${baseUrl.replace(/\/$/, '')}/chat/completions`;
     const oaiMessages = [{ role: 'system', content: systemPrompt }];
     for (const m of messages) {
         if (typeof m.content === 'string') {
-            oaiMessages.push({ role: m.role, content: m.content });
+            oaiMessages.push({ role: m.role, content: sanitizeContent(m.content) });
         }
         else if (Array.isArray(m.content)) {
             const textParts = [];
             for (const c of m.content) {
                 if (c.type === 'text')
-                    textParts.push(c.text ?? '');
+                    textParts.push(sanitizeContent(String(c.text ?? '')));
                 else if (c.type === 'tool_result') {
-                    oaiMessages.push({ role: 'tool', tool_call_id: c.tool_use_id, content: c.content });
+                    oaiMessages.push({ role: 'tool', tool_call_id: c.tool_use_id, content: sanitizeContent(String(c.content ?? '')) });
                 }
             }
             if (textParts.length)

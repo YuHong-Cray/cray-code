@@ -20,7 +20,7 @@ function useTerminalWidth(): number {
  *   - Clipboard paste support (text + image paths)
  *   - Escape to cancel, Ctrl+C to cancel or exit
  */
-import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
+import React, { useState, useEffect, useLayoutEffect, useRef, useCallback, useMemo } from 'react';
 import { render, Text, Box, useInput, useApp, Static, useStdout } from 'ink';
 import { existsSync, readFileSync, mkdirSync, writeFileSync, statSync, realpathSync } from 'fs';
 import { join, basename, resolve, sep } from 'path';
@@ -28,8 +28,10 @@ import { homedir } from 'os';
 import type { CrayCode } from '../cray.js';
 import type { Message, ContentBlock } from '../types/message.js';
 import { ThinkingBlock } from '../components/ThinkingBlock.js';
-import { ToolCallBlock, tickSpinner } from '../components/ToolCallBlock.js';
+import { ToolCallBlock } from '../components/ToolCallBlock.js';
 import { MessageTimestamp } from '../components/MessageTimestamp.js';
+import StatusLine from '../components/StatusLine.js';
+import ThinkingSpinner from '../components/ThinkingSpinner.js';
 import { Markdown } from '../components/Markdown.js';
 import { DiffBlock } from '../components/DiffBlock.js';
 import { TaskSummary } from '../components/TaskSummary.js';
@@ -53,7 +55,7 @@ import { openFileDialog } from '../utils/fileDialog.js';
 import { generateDiff, writeDiff } from '../utils/diff.js';
 import type { DiffResult } from '../utils/diff.js';
 
-interface ReplScreenProps { cray: CrayCode; initialPrompt?: string; }
+interface ReplScreenProps { cray: CrayCode; initialPrompt?: string; onForceRefresh?: () => void; }
 
 // ─── Attachment Types ────────────────────────────────────────────────────
 
@@ -107,6 +109,48 @@ function readImageAsBase64(filePath: string): { data: string; mediaType: string 
 }
 
 
+// ─── Paste reference helpers (Claude Code style) ───────────────────
+// Pasted content is stored in a side map; the input buffer holds a short
+// placeholder like [Pasted text #1 +5 lines]. On submit, refs are expanded.
+
+interface PastedContent {
+  id: number;
+  type: 'text';
+  content: string;
+}
+
+function getPastedTextRefNumLines(text: string): number {
+  return (text.match(/\r\n|\r|\n/g) || []).length;
+}
+
+function formatPastedTextRef(id: number, numLines: number): string {
+  if (numLines === 0) return `[Pasted text #${id}]`;
+  return `[Pasted text #${id} +${numLines} lines]`;
+}
+
+function parsePasteReferences(input: string): Array<{ id: number; match: string; index: number; numLines: number }> {
+  const refPattern = /\[Pasted text #(\d+)(?:\s+\+(\d+)\s+lines)?\]/g;
+  const matches = [...input.matchAll(refPattern)];
+  return matches.map(m => ({
+    id: parseInt(m[1]),
+    match: m[0],
+    index: m.index,
+    numLines: m[2] ? parseInt(m[2]) : 0,
+  })).filter(m => m.id > 0);
+}
+
+function expandPastedTextRefs(input: string, pastedContents: Record<number, PastedContent>): string {
+  const refs = parsePasteReferences(input);
+  let expanded = input;
+  for (let i = refs.length - 1; i >= 0; i--) {
+    const ref = refs[i];
+    const content = pastedContents[ref.id];
+    if (content?.type !== 'text') continue;
+    expanded = expanded.slice(0, ref.index) + content.content + expanded.slice(ref.index + ref.match.length);
+  }
+  return expanded;
+}
+
 // ─── InputArea: isolated input component — keystrokes don't cascade to parent ──
 
 interface InputAreaProps {
@@ -121,6 +165,8 @@ interface InputAreaProps {
   onToggleThinking: () => void;
   onTogglePermission: () => void;
   onForceExit: () => void;
+  /** Called when the suggestion box is closed (input no longer a slash partial) */
+  onSuggestionsClosed?: () => void;
   /** Attached files pending send */
   attachments: Attachment[];
   /** Add an attachment */
@@ -137,7 +183,17 @@ interface InputAreaProps {
   setDraftBeforeNav: (draft: string) => void;
 }
 
-const InputArea: React.FC<InputAreaProps> = ({ loadingRef, askStateRef, onEnter, onEscape, onCancel, onSideQuestion, setAskState, onToggleTools, onToggleThinking, onTogglePermission, onForceExit, attachments, onAttach, onRemoveAttachment, permissionMode, history, histIdx, draftBeforeNav, setHistIdx, setDraftBeforeNav }) => {
+/** True when val starts with '/' and has exactly ONE slash — valid slash command input */
+function isSingleSlash(val: string): boolean {
+  return val.startsWith('/') && val.split('/').length - 1 === 1;
+}
+
+/** True when val looks like a partial slash command — the suggestion box is shown */
+function isSlashPartial(val: string): boolean {
+  return val.startsWith('/') && val.split('/').length - 1 <= 1 && !val.includes(' ');
+}
+
+const InputArea: React.FC<InputAreaProps> = React.memo(({ loadingRef, askStateRef, onEnter, onEscape, onCancel, onSideQuestion, setAskState, onToggleTools, onToggleThinking, onTogglePermission, onForceExit, onSuggestionsClosed, attachments, onAttach, onRemoveAttachment, permissionMode, history, histIdx, draftBeforeNav, setHistIdx, setDraftBeforeNav }) => {
   const cmds = useRef(getAllCommands());
   const inputWidth = useTerminalWidth() - 2; // Account for root padding
 
@@ -146,22 +202,146 @@ const InputArea: React.FC<InputAreaProps> = ({ loadingRef, askStateRef, onEnter,
   const [, forceRender] = useState(0);
   const { val, cursor } = stateRef.current;
 
+  // ─── Paste folding (Claude Code style) ────────────────────────────
+  // Two paths to detect pastes:
+  //   1. Single-event paste: input contains \n → fold immediately
+  //   2. Multi-event paste: rapid \r keystrokes → detected via timing,
+  //      newlines inserted instead of submitting. When burst ends, folded.
+  // Preceding typed text is preserved — the fold replaces only pasted text.
+  const PASTE_BURST_MS = 70;
+  const PASTE_FOLD_CHAR = 200;
+  const lastKeyTimeRef = useRef(0);
+  const [pastedContents, setPastedContents] = useState<Record<number, PastedContent>>({});
+  const pastedContentsRef = useRef<Record<number, PastedContent>>({});
+  const nextPasteIdRef = useRef(1);
+  // During multi-event paste: accumulates raw content. insertStart marks where
+  // the *paste* portion begins in s.val – reset on first \r of each burst.
+  const pasteAccumRef = useRef<{ id: number; content: string; insertStart: number } | null>(null);
+  const pasteTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const cancelPasteTimer = () => {
+    if (pasteTimerRef.current !== null) { clearTimeout(pasteTimerRef.current); pasteTimerRef.current = null; }
+  };
+
+  /** Fold accumulated paste content into a [Pasted text #N] ref.
+   *  Only the pasted portion (from the first \r) is replaced — text typed
+   *  before the paste that was fast enough to trigger burst timing is preserved. */
+  const flushPasteAccum = useCallback(() => {
+    cancelPasteTimer();
+    const accum = pasteAccumRef.current;
+    if (!accum || !accum.content) { pasteAccumRef.current = null; return; }
+    const s = stateRef.current;
+    const text = accum.content;
+    const numLines = getPastedTextRefNumLines(text);
+    if (numLines > 0 || text.length > PASTE_FOLD_CHAR) {
+      const ref = formatPastedTextRef(accum.id, numLines);
+      setPastedContents(prev => {
+        const next: Record<number, PastedContent> = { ...prev, [accum.id]: { id: accum.id, type: 'text' as const, content: text } };
+        pastedContentsRef.current = next;
+        return next;
+      });
+      if (accum.insertStart >= 0 && accum.insertStart <= s.cursor) {
+        s.val = s.val.slice(0, accum.insertStart) + ref + s.val.slice(s.cursor);
+        s.cursor = accum.insertStart + ref.length;
+      } else {
+        s.val = s.val.slice(0, s.cursor) + ref + s.val.slice(s.cursor);
+        s.cursor += ref.length;
+      }
+    }
+    pasteAccumRef.current = null;
+    forceRender(n => n + 1);
+  }, []);
+
+  const schedulePasteFlush = () => {
+    cancelPasteTimer();
+    pasteTimerRef.current = setTimeout(() => {
+      pasteTimerRef.current = null;
+      if (pasteAccumRef.current?.content) flushPasteAccum();
+      else pasteAccumRef.current = null;
+    }, 200);
+  };
+
+  /** Fold a string containing newlines – used for single-event pastes.
+   *  Inserts up to the first \n as literal text, folds the rest into a ref. */
+  const foldPastedString = useCallback((raw: string) => {
+    const s = stateRef.current;
+    const normalized = raw.replace(/\r\n|\r/g, '\n');
+    const firstNL = normalized.indexOf('\n');
+    if (firstNL === -1) {
+      // No newline – insert as-is
+      s.val = s.val.slice(0, s.cursor) + normalized + s.val.slice(s.cursor);
+      s.cursor += normalized.length;
+      forceRender(n => n + 1);
+      return;
+    }
+    // Insert text before first newline as literal, fold the rest
+    const before = normalized.slice(0, firstNL);
+    const after = normalized.slice(firstNL);
+    const numLines = getPastedTextRefNumLines(after);
+    const id = nextPasteIdRef.current++;
+    const ref = formatPastedTextRef(id, numLines);
+    setPastedContents(prev => {
+      const next: Record<number, PastedContent> = { ...prev, [id]: { id, type: 'text' as const, content: after } };
+      pastedContentsRef.current = next;
+      return next;
+    });
+    s.val = s.val.slice(0, s.cursor) + before + ref + s.val.slice(s.cursor);
+    s.cursor += before.length + ref.length;
+    forceRender(n => n + 1);
+  }, []);
 
 
 
-  // ─── Debounced suggestions: only recompute 100ms after typing stops ──
+
+  // ─── Debounced suggestions: recompute 100ms after typing stops ──
+  // Clear happens immediately (same commit) when val no longer matches the
+  // /-command pattern; only filtering is debounced.  boxVisible is derived
+  // from val on every render so the suggestion box disappears in the SAME
+  // frame the slash is deleted — no intermediate frame lingers on screen.
   const [suggestions, setSuggestions] = useState<string[]>([]);
   const [selIdx, setSelIdx] = useState(-1);
+  // The box is drawn only when this is true.  It turns false synchronously on
+  // the same render that clears suggestions, so Ink writes the empty frame and
+  // the eraseLines math stays in sync (no residual border/command ghosting).
+  const boxVisible = isSlashPartial(val) && suggestions.length > 0;
+  // Cap the visible list so the box never grows tall enough to overflow the
+  // terminal (which can desync Ink's erase path and leave ghost lines when the
+  // suggestions are cleared). Remaining items are summarized in one line.
+  const MAX_SUGGESTIONS_VISIBLE = 10;
+  const visibleSuggestions = boxVisible ? suggestions.slice(0, MAX_SUGGESTIONS_VISIBLE) : [];
+  const hiddenCount = boxVisible ? suggestions.length - visibleSuggestions.length : 0;
+  const clearSuggestions = useCallback(() => {
+    if (suggestions.length > 0) {
+      setSuggestions([]);
+      setSelIdx(-1);
+    }
+  }, [suggestions.length]);
+  // When the suggestion box closes (val stopped matching a slash partial), tell
+  // the parent to force-refresh the terminal so any residue from Ink's erase
+  // path is scrubbed. Fires only on the visible→hidden transition.
+  const wasBoxVisibleRef = useRef(false);
+  useLayoutEffect(() => {
+    if (wasBoxVisibleRef.current && !boxVisible) {
+      onSuggestionsClosed?.();
+    }
+    wasBoxVisibleRef.current = boxVisible;
+  });
   const debounceRef = useRef<ReturnType<typeof setTimeout>>();
   useEffect(() => {
+    // Immediate clear when val no longer looks like a slash-command partial
+    if (!isSlashPartial(val)) {
+      clearSuggestions();
+      return;
+    }
+    // Debounced recompute
     clearTimeout(debounceRef.current);
     debounceRef.current = setTimeout(() => {
       let items: string[];
       if (val === '/') items = cmds.current.filter(c => c.userInvocable).map(c => c.name);
-      else if (val.startsWith('/') && !val.includes(' ')) {
+      else {
         const partial = val.slice(1);
         items = cmds.current.filter(c => c.userInvocable && c.name.startsWith(partial)).map(c => c.name);
-      } else items = [];
+      }
       setSuggestions(items);
       setSelIdx(items.length > 0 ? 0 : -1);
     }, 100);
@@ -180,12 +360,24 @@ const InputArea: React.FC<InputAreaProps> = ({ loadingRef, askStateRef, onEnter,
       return;
     }
 
+    // ─── Paste burst detection ──
+    const now = Date.now();
+    const elapsed = now - lastKeyTimeRef.current;
+    const isPasteBurst = elapsed > 0 && elapsed < PASTE_BURST_MS;
+    lastKeyTimeRef.current = now;
+    // Burst break: this keystroke arrives after a pause — flush previous burst
+    if (!isPasteBurst && pasteAccumRef.current) {
+      cancelPasteTimer();
+      flushPasteAccum();
+    }
+
     const loading = loadingRef.current;
     const s = stateRef.current; // always the latest
 
     // Escape — clear input or cancel
     if (key.escape) {
-      if (suggestions.length > 0) { s.val = ''; s.cursor = 0; forceRender(n => n + 1); return; }
+      if (pasteAccumRef.current) { cancelPasteTimer(); pasteAccumRef.current = null; }
+      if (suggestions.length > 0) { clearSuggestions(); s.val = ''; s.cursor = 0; forceRender(n => n + 1); return; }
       if (s.val) { s.val = ''; s.cursor = 0; forceRender(n => n + 1); return; }
       onEscape();
       return;
@@ -209,9 +401,7 @@ const InputArea: React.FC<InputAreaProps> = ({ loadingRef, askStateRef, onEnter,
 
     // Up/Down arrows — history navigation (when no suggestions)
     if (key.upArrow && history.length > 0) {
-      if (histIdx === -1) {
-        setDraftBeforeNav(s.val);
-      }
+      if (histIdx === -1) { setDraftBeforeNav(s.val); }
       const nextIdx = Math.min(histIdx + 1, history.length - 1);
       if (nextIdx >= 0 && nextIdx !== histIdx) {
         s.val = history[nextIdx] ?? '';
@@ -228,10 +418,7 @@ const InputArea: React.FC<InputAreaProps> = ({ loadingRef, askStateRef, onEnter,
         s.cursor = s.val.length;
         setHistIdx(nextIdx);
       } else {
-        // Restore draft
-        s.val = draftBeforeNav;
-        s.cursor = s.val.length;
-        setHistIdx(-1);
+        s.val = draftBeforeNav; s.cursor = s.val.length; setHistIdx(-1);
       }
       forceRender(n => n + 1);
       return;
@@ -243,12 +430,57 @@ const InputArea: React.FC<InputAreaProps> = ({ loadingRef, askStateRef, onEnter,
       return;
     }
 
-    // During loading: slash commands and /btw are dispatched immediately
+    // ─── Paste burst: accumulate text, don't submit on newlines ──
+    // Only start a paste accumulator when we see a \r — fast typing before
+    // the paste is kept as-is. insertStart marks where the paste portion begins.
+    if (isPasteBurst) {
+      cancelPasteTimer();
+      // Single-event paste arriving during fast typing: fold immediately
+      if (input && (input.includes('\n') || input.includes('\r')) && !key.return) {
+        if (histIdx !== -1) setHistIdx(-1);
+        foldPastedString(input);
+        return;
+      }
+      if (key.return) {
+        if (!pasteAccumRef.current) {
+          const id = nextPasteIdRef.current++;
+          pasteAccumRef.current = { id, content: '', insertStart: s.cursor };
+        }
+        pasteAccumRef.current.content += '\n';
+        s.val = s.val.slice(0, s.cursor) + '\n' + s.val.slice(s.cursor);
+        s.cursor += 1;
+      } else if (input === '\n' || input === '\r') {
+        // Bare LF/CR — skip, already handled by key.return above
+      } else if (pasteAccumRef.current) {
+        // Already inside a paste burst — accumulate or backspace
+        if (key.backspace && pasteAccumRef.current.content.length > 0) {
+          pasteAccumRef.current.content = pasteAccumRef.current.content.slice(0, -1);
+          if (s.cursor > 0) { s.val = s.val.slice(0, s.cursor - 1) + s.val.slice(s.cursor); s.cursor--; }
+        } else if (input && !key.ctrl && !key.meta) {
+          pasteAccumRef.current.content += input;
+          s.val = s.val.slice(0, s.cursor) + input + s.val.slice(s.cursor);
+          s.cursor += input.length;
+        }
+      } else {
+        // Fast typing before paste: just insert normally
+        if (input && !key.ctrl && !key.meta) {
+          s.val = s.val.slice(0, s.cursor) + input + s.val.slice(s.cursor);
+          s.cursor += input.length;
+        }
+      }
+      if (pasteAccumRef.current) schedulePasteFlush();
+      forceRender(n => n + 1);
+      return;
+    }
+
+    // ─── Not a paste burst ─────────────────────────────────────────
+
+    // During loading: slash commands and /btw dispatched immediately.
     if (loading) {
       if (key.return) {
-        if (s.val.trim() && s.val.trim().startsWith('/')) {
-          // All slash commands work during loading — dispatch to onEnter
+        if (s.val.trim() && isSingleSlash(s.val.trim())) {
           const cmd = s.val.trim();
+          clearSuggestions();
           s.val = ''; s.cursor = 0; forceRender(n => n + 1);
           if (isBtwInput(cmd)) { onSideQuestion(cmd); return; }
           onEnter(cmd);
@@ -267,18 +499,17 @@ const InputArea: React.FC<InputAreaProps> = ({ loadingRef, askStateRef, onEnter,
         return;
       }
       if (input && !key.ctrl && !key.meta) {
-        const candidate = s.val + input;
-        if (candidate.startsWith('/')) { s.val = candidate; s.cursor = candidate.length; forceRender(n => n + 1); }
-        return;
+        s.val = s.val.slice(0, s.cursor) + input + s.val.slice(s.cursor);
+        s.cursor += input.length;
+        forceRender(n => n + 1);
       }
       return;
     }
 
-    // Enter
     if (key.return) {
       if (suggestions.length > 0 && selIdx >= 0) {
         const line = s.val.trim();
-        const exactMatch = line.startsWith('/') && cmds.current.some(cmd => cmd.userInvocable && `/${cmd.name}` === line);
+        const exactMatch = isSingleSlash(line) && cmds.current.some(cmd => cmd.userInvocable && `/${cmd.name}` === line);
         if (!exactMatch) {
           const selected = suggestions[selIdx];
           const cmd = cmds.current.find(cmd => cmd.name === selected);
@@ -289,8 +520,17 @@ const InputArea: React.FC<InputAreaProps> = ({ loadingRef, askStateRef, onEnter,
           return;
         }
       }
+      // ─── Submit: expand paste refs back to original content ──
       const trimmed = s.val.trim();
-      if (trimmed) { onEnter(trimmed); s.val = ''; s.cursor = 0; setHistIdx(-1); forceRender(n => n + 1); }
+      if (trimmed) {
+        if (pasteAccumRef.current) { cancelPasteTimer(); flushPasteAccum(); }
+        const expanded = expandPastedTextRefs(s.val, pastedContentsRef.current);
+        setPastedContents({}); pastedContentsRef.current = {};
+        clearSuggestions();
+        onEnter(expanded);
+        s.val = ''; s.cursor = 0; setHistIdx(-1);
+      }
+      forceRender(n => n + 1);
       return;
     }
 
@@ -302,24 +542,15 @@ const InputArea: React.FC<InputAreaProps> = ({ loadingRef, askStateRef, onEnter,
     if ((key.ctrl && input === 'a')) { s.cursor = 0; forceRender(n => n + 1); return; }
     if ((key.ctrl && input === 'e')) { s.cursor = s.val.length; forceRender(n => n + 1); return; }
 
-    // Backspace / Delete — unified to handle Windows terminals where Backspace
-    // sends Delete sequence (\x1b[3~) instead of \x7f, causing Ink to set
-    // key.delete=true instead of key.backspace=true for the physical Backspace key.
+    // Backspace / Delete — unified
     if (key.backspace || key.delete) {
       if (key.delete && s.cursor === 0) {
-        // At position 0 with explicit Delete key — delete forward
-        if (s.cursor < s.val.length) {
-          s.val = s.val.slice(0, s.cursor) + s.val.slice(s.cursor + 1);
-          forceRender(n => n + 1);
-        }
+        if (s.cursor < s.val.length) { s.val = s.val.slice(0, s.cursor) + s.val.slice(s.cursor + 1); forceRender(n => n + 1); }
       } else if (s.cursor > 0) {
-        // Default: delete character before cursor (backspace behavior)
-        // Handles both actual Backspace and Windows-mapped Backspace->Delete
         s.val = s.val.slice(0, s.cursor - 1) + s.val.slice(s.cursor);
         s.cursor--;
         forceRender(n => n + 1);
       } else if (s.val.length === 0 && attachments.length > 0) {
-        // Empty input + attachments: remove the last attachment
         onRemoveAttachment(attachments.length - 1);
       }
       return;
@@ -327,62 +558,71 @@ const InputArea: React.FC<InputAreaProps> = ({ loadingRef, askStateRef, onEnter,
 
     // Toggle collapsed tool sections
     if (input === 'e' && !loading && s.val === '') { onToggleTools(); return; }
-    // Toggle thinking blocks
     if (input === 'o' && !loading && s.val === '') { onToggleThinking(); return; }
-    // Open file dialog (press + with empty input)
     if (input === '+' && !loading && s.val === '') { try { const p = openFileDialog('all'); if (p) onAttach(p); } catch {} return; }
-    // Cycle permission mode (press s with empty input)
     if ((input === 's' || input === 'S') && !loading && s.val === '') { onTogglePermission(); return; }
 
-    // Normal text input — insert at cursor position (into ref, always latest)
+    // Single-event paste: input contains \n or \r — fold immediately
+    if (input && (input.includes('\n') || input.includes('\r')) && !key.ctrl && !key.meta) {
+      if (histIdx !== -1) setHistIdx(-1);
+      foldPastedString(input);
+      return;
+    }
+
+    // Normal text input (single char)
     if (input && !key.ctrl && !key.meta) {
-      // If navigating history, typing resets to fresh input state
       if (histIdx !== -1) setHistIdx(-1);
       s.val = s.val.slice(0, s.cursor) + input + s.val.slice(s.cursor);
       s.cursor += input.length;
       forceRender(n => n + 1);
-
-      // Auto-detect pasted file paths that point to existing image files.
-      // Check the last "word" in the buffer (after a space or the whole string).
       const words = s.val.split(/[\s,;]+/);
       const lastWord = words[words.length - 1];
       if (lastWord && lastWord.length > 3) {
         const imgPath = checkImagePath(lastWord);
-        if (imgPath && !attachments.some(a => a.path === imgPath)) {
-          onAttach(imgPath);
-          // Remove the path text from buffer since it's now an attachment
-          const lastIdx = s.val.lastIndexOf(lastWord);
-          if (lastIdx >= 0) {
-            s.val = s.val.slice(0, lastIdx) + s.val.slice(lastIdx + lastWord.length);
-            s.cursor = Math.min(s.cursor, s.val.length);
-          }
-        }
+        if (imgPath && !attachments.some(a => a.path === imgPath)) { onAttach(imgPath); }
       }
     }
   });
 
   return (
     <Box flexDirection="column">
-      {suggestions.length > 0 && (
-        <Box flexDirection="column" marginBottom={1}
-          borderStyle="round" borderColor="#636E72"
-          paddingLeft={1} paddingRight={1}>
-          <Box marginBottom={1}><Text dimColor bold>Commands ({suggestions.length})</Text></Box>
-          {suggestions.map((name: string, i: number) => {
-            const cmd = cmds.current.find(c => c.name === name);
-            const hint = cmd?.argumentHint ? ` ${cmd.argumentHint}` : '';
-            const desc = cmd?.description ?? '';
-            return (
-              <Box key={name}>
-                <Text color={i === selIdx ? '#00B894' : '#A29BFE'} bold>
-                  {i === selIdx ? '> ' : '  '}/{name}{hint}
-                </Text>
-                <Text dimColor>  — {desc}</Text>
-              </Box>
-            );
-          })}
+      {/* Suggestions — container always present so Ink tracks height → 0 cleanly.
+          boxVisible is derived from val so the box disappears in the same frame
+          the slash is deleted; Ink then clears exactly the lines it drew. */}
+      <Box flexDirection="column">
+        <Box
+          flexDirection="column"
+          borderStyle={boxVisible ? 'round' : undefined}
+          borderColor={boxVisible ? '#636E72' : undefined}
+          paddingLeft={boxVisible ? 1 : 0}
+          paddingRight={boxVisible ? 1 : 0}
+          marginBottom={boxVisible ? 1 : 0}
+        >
+          {boxVisible && (
+            <>
+              <Box marginBottom={1}><Text dimColor bold>Commands ({suggestions.length})</Text></Box>
+              {visibleSuggestions.map((name: string, i: number) => {
+                const cmd = cmds.current.find(c => c.name === name);
+                const hint = cmd?.argumentHint ? ` ${cmd.argumentHint}` : '';
+                const desc = cmd?.description ?? '';
+                return (
+                  <Box key={name}>
+                    <Text color={i === selIdx ? '#00B894' : '#A29BFE'} bold>
+                      {i === selIdx ? '> ' : '  '}/{name}{hint}
+                    </Text>
+                    <Text dimColor>  — {desc}</Text>
+                  </Box>
+                );
+              })}
+              {hiddenCount > 0 && (
+                <Box marginTop={1}>
+                  <Text dimColor italic>… {hiddenCount} more</Text>
+                </Box>
+              )}
+            </>
+          )}
         </Box>
-      )}
+      </Box>
       {/* ─── Attachment bar ─── */}
       {attachments.length > 0 && (
         <Box flexDirection="column" marginBottom={1}
@@ -399,30 +639,70 @@ const InputArea: React.FC<InputAreaProps> = ({ loadingRef, askStateRef, onEnter,
         </Box>
       )}
       {/* ─── Input prompt separator ─── */}
-      <Box><Text dimColor>{"─".repeat(Math.max(4, inputWidth))}</Text></Box>
+      <Box width={inputWidth} overflowX="hidden"><Text dimColor>{'─'.repeat(Math.max(4, inputWidth))}</Text></Box>
       <Box>
         <Box flexGrow={1}>
           <Text color="#6C5CE7" bold>Cray&gt; </Text>
           {val.length === 0 && attachments.length === 0 ? (
             <Text color="#636E72" dimColor>Type a message… (Ctrl+E to exit)</Text>
-          ) : (
-            <>
-              <Text>{val.slice(0, cursor)}</Text>
-              <Text inverse>{val[cursor] || ' '}</Text>
-              <Text>{val.slice(cursor + 1)}</Text>
-            </>
-          )}
+          ) : (() => {
+            const refs = parsePasteReferences(val);
+            if (refs.length > 0) {
+              // Walk val segment by segment. Text before/between/after refs is
+              // dim; refs are gold bold. Cursor falls through one of the segments.
+              const segments: { text: string; isRef: boolean; start: number }[] = [];
+              let pos = 0;
+              for (const ref of refs) {
+                if (ref.index > pos) {
+                  segments.push({ text: val.slice(pos, ref.index), isRef: false, start: pos });
+                }
+                segments.push({ text: ref.match, isRef: true, start: ref.index });
+                pos = ref.index + ref.match.length;
+              }
+              if (pos < val.length) {
+                segments.push({ text: val.slice(pos), isRef: false, start: pos });
+              }
+              const parts: React.ReactNode[] = [];
+              for (const seg of segments) {
+                if (cursor >= seg.start && cursor < seg.start + seg.text.length) {
+                  const local = cursor - seg.start;
+                  const refColor = seg.isRef ? '#FDCB6E' as const : undefined;
+                  parts.push(
+                    <Text key={`s-${seg.start}`} dimColor={!seg.isRef} color={refColor}>
+                      {seg.text.slice(0, local)}
+                    </Text>,
+                    <Text key={`cur-${seg.start}`} inverse color={refColor}>{seg.text[local] || ' '}</Text>,
+                    <Text key={`sa-${seg.start}`} dimColor={!seg.isRef} color={refColor}>{seg.text.slice(local + 1)}</Text>,
+                  );
+                } else {
+                  parts.push(
+                    <Text key={`seg-${seg.start}`} color={seg.isRef ? '#FDCB6E' : undefined} bold={seg.isRef} dimColor={!seg.isRef}>
+                      {seg.text}
+                    </Text>,
+                  );
+                }
+              }
+              if (cursor >= val.length) {
+                parts.push(<Text key="end-cur" inverse> </Text>);
+              }
+              return <Text>{parts}</Text>;
+            }
+            return (
+              <>
+                <Text>{val.slice(0, cursor)}</Text>
+                <Text inverse>{val[cursor] || ' '}</Text>
+                <Text>{val.slice(cursor + 1)}</Text>
+              </>
+            );
+          })()}
         </Box>
         <Text dimColor>  {modeSymbol(permissionMode)} {modeLabel(permissionMode)} [S]</Text>
       </Box>
-      <Box><Text dimColor>{"─".repeat(Math.max(4, inputWidth))}</Text></Box>
-      {/* ─── Status bar: action keys & permission mode ─── */}
-      <Box marginTop={0}>
-        <Text dimColor>  [+] </Text>
-      </Box>
+      <Box width={inputWidth} overflowX="hidden"><Text dimColor>{'─'.repeat(Math.max(4, inputWidth))}</Text></Box>
+      {/* [+] file attachment removed — doesn't work across all environments */}
     </Box>
   );
-};
+});
 
 
 
@@ -444,8 +724,8 @@ function useHistory() {
       const next = [entry, ...prev.filter((h) => h !== entry)].slice(0, 200);
       // Persist
       try {
-        mkdirSync(join(homedir(), '.cray'), { recursive: true });
-        writeFileSync(historyPath, JSON.stringify(next, null, 2), 'utf-8');
+        mkdirSync(join(homedir(), '.cray'), { recursive: true, mode: 0o700 });
+        writeFileSync(historyPath, JSON.stringify(next, null, 2), { encoding: 'utf-8', mode: 0o600 });
       } catch { /* non-fatal */ }
       return next;
     });
@@ -454,7 +734,15 @@ function useHistory() {
   return { history, histIdx, draftBeforeNav, push, setHistIdx, setDraftBeforeNav };
 }
 
-const ReplScreen: React.FC<ReplScreenProps> = ({ cray, initialPrompt }) => {
+const ReplScreen: React.FC<ReplScreenProps> = ({ cray, initialPrompt, onForceRefresh }) => {
+  // Bumped whenever the terminal is force-refreshed (suggestion box closed).
+  // Changing the <Static> key remounts it so Ink re-emits the full static
+  // frame from the top after the screen was wiped.
+  const [refreshEpoch, setRefreshEpoch] = useState(0);
+  const handleForceRefresh = useCallback(() => {
+    setRefreshEpoch(e => e + 1);
+    onForceRefresh?.();
+  }, [onForceRefresh]);
   const [messages, setMessages] = useState<Message[]>([]);
   const [loading, setLoading] = useState(false);
   const [cancelling, setCancelling] = useState(false);
@@ -462,6 +750,8 @@ const ReplScreen: React.FC<ReplScreenProps> = ({ cray, initialPrompt }) => {
   const [turns, setTurns] = useState(0);
   const [showWelcome, setShowWelcome] = useState(true);
   const [verifying, setVerifying] = useState(false);
+  const verifyingRef = useRef(false);
+  verifyingRef.current = verifying;
 
   // ─── Attachment state ─────────────────────────────────────────────
   const [attachments, setAttachments] = useState<Attachment[]>([]);
@@ -504,7 +794,12 @@ const ReplScreen: React.FC<ReplScreenProps> = ({ cray, initialPrompt }) => {
 
   // Live streaming state — minimal, no per-token updates to avoid flickering
   const [thinking, setThinking] = useState(false);
-  const [toolCount, setToolCount] = useState(0);
+
+  // ─── TodoWrite plan list — show todo items during execution ──
+  const [planItems, setPlanItems] = useState<any[] | null>(null);
+
+  // Elapsed time for thinking updates naturally via onThinking → setMessages (~250ms).
+  // No separate ticker needed — it would only cause unnecessary full-component re-renders.
 
   // ─── Execution time tracking ────────────────────────────────────
   const executionStartRef = useRef(0);
@@ -524,32 +819,8 @@ const ReplScreen: React.FC<ReplScreenProps> = ({ cray, initialPrompt }) => {
   interface DiffBlockEntry { id: string; filePath: string; operation: 'write' | 'edit' | 'overwrite' | 'create'; diff: DiffResult; }
   const [diffBlocks, setDiffBlocks] = useState<DiffBlockEntry[]>([]);
 
-  // ─── Spinner animation — typewriter-style status + braille spinner ──
-  const SPINNER_FRAMES = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
-  const [spinnerTick, setSpinnerTick] = useState(0);
-  const idleRef = useRef(true);
-  useEffect(() => {
-    const active = loading || verifying || cancelling;
-    if (!active) { idleRef.current = true; setSpinnerTick(0); return; }
-    idleRef.current = false;
-    const iv = setInterval(() => { setSpinnerTick(t => t + 1); tickSpinner(); }, 100);
-    return () => clearInterval(iv);
-  }, [loading, verifying, cancelling]);
-
-  // Build the full status text
-  const fullStatusText = useMemo(() => {
-    if (cancelling) return 'Cancelling…';
-    if (verifying) return 'Verifying…';
-    if (!loading) return '';
-    const tools = toolCount > 0 ? `${toolCount} tools` : '';
-    return tools ? `Processing… (${tools})` : 'Processing…';
-  }, [loading, verifying, cancelling, toolCount]);
-
-  // Typewriter effect: reveal one more character every 100ms tick, loop back to 0
-  const typewriterIdx = idleRef.current || !fullStatusText ? -1 : (spinnerTick % (fullStatusText.length + 10));
-  const visibleText = typewriterIdx < 0 ? '' : fullStatusText.slice(0, typewriterIdx + 1);
-
-  const spinner = idleRef.current ? ' ' : SPINNER_FRAMES[spinnerTick % SPINNER_FRAMES.length];
+  // ─── Task done stats (passed to StatusLine for one-line display after completion) ──
+  const [doneStats, setDoneStats] = useState<{ elapsed: number; tokens: number } | null>(null);
 
   // ─── Trust dialog at startup ────────────────────────────────────
   const cwd = (cray as any).toolContext?.cwd ?? process.cwd();
@@ -605,7 +876,7 @@ const ReplScreen: React.FC<ReplScreenProps> = ({ cray, initialPrompt }) => {
   const [toolProgresses, setToolProgresses] = useState<Map<string, ToolProgress>>(new Map());
   // Task summary — accumulated across tool calls, shown after done
   type FileEdit = { file: string; tool: string; detail: string };
-  const [taskSummary, setTaskSummary] = useState<{ files: SummaryFile[]; description: string; duration?: string; totalTurns?: number; thinkingElapsed?: number } | null>(null);
+  const [taskSummary, setTaskSummary] = useState<{ files: SummaryFile[]; description: string; duration?: string; totalTurns?: number; totalInputTokens?: number; totalOutputTokens?: number; thinkingElapsed?: number } | null>(null);
   const taskSummaryRef = useRef(taskSummary);
   useEffect(() => { taskSummaryRef.current = taskSummary; }, [taskSummary]);
   /** Previous task summary, folded into a collapsed line during the next query */
@@ -614,7 +885,30 @@ const ReplScreen: React.FC<ReplScreenProps> = ({ cray, initialPrompt }) => {
   const abortRef = useRef<AbortController | null>(null);
   const messagesRef = useRef<Message[]>([]);
   messagesRef.current = messages;
-  const streamTextsRef = useRef<Record<string, string>>({});
+  /**
+   * Streaming text buffer — accumulated during onText, displayed in dynamic
+   * zone.  At done, it goes null and the real assistant message enters Static.
+   */
+  const [streamingText, setStreamingText] = useState<string | null>(null);
+  const streamTextRef = useRef<string>('');
+  /** Throttle timer for streaming text — limits re-render rate during rapid output */
+  const streamThrottleRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  /**
+   * Tool progress buffer — batched updates to avoid flickering from rapid
+   * tool_start/tool_end events.  Changes go to the ref immediately but only
+   * flush to React state every ~250ms via throttle.
+   */
+  const toolProgressBufRef = useRef<Map<string, ToolProgress>>(new Map());
+  const toolProgressThrottleRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const flushToolProgress = useCallback(() => {
+    if (toolProgressThrottleRef.current) {
+      clearTimeout(toolProgressThrottleRef.current);
+      toolProgressThrottleRef.current = null;
+    }
+    setToolProgresses(new Map(toolProgressBufRef.current));
+  }, []);
+
   const touchedFilesRef = useRef<Map<string, FileEdit>>(new Map());
   const thinkingStartRef = useRef<number>(0); // Track when thinking started (ms)
   const thinkingElapsedRef = useRef<number>(0); // Total elapsed (ms) from thinking_done
@@ -699,10 +993,13 @@ const ReplScreen: React.FC<ReplScreenProps> = ({ cray, initialPrompt }) => {
     setShowWelcome(false);
     loadingRef.current = true;
     executionStartRef.current = Date.now();
-    setLoading(true); setCancelling(false); setVerifying(false); setError(null); setToolCount(0);
+    setLoading(true); setCancelling(false); setVerifying(false); setError(null);
     setThinking(false);
     setThinkingSummary(null);
+    setStreamingText(null);
+    streamTextRef.current = '';
     setToolProgresses(new Map());
+    setPlanItems(null);
     // Fold the previous task summary — save to ref before clearing
     if (taskSummaryRef.current) prevTaskSummaryRef.current = taskSummaryRef.current;
     setTaskSummary(null);
@@ -793,6 +1090,7 @@ const ReplScreen: React.FC<ReplScreenProps> = ({ cray, initialPrompt }) => {
         if (!thinkingStarted && thinkingAccum.trim()) {
           thinkingStarted = true;
           const thinkingId = `thinking-${_turn}`;
+            const streamingElapsed = thinkingStartRef.current > 0 ? (Date.now() - thinkingStartRef.current) / 1000 : 0;
           setMessages((prevMsgs) => {
             if (prevMsgs.some((m) => m.id === thinkingId)) return prevMsgs;
             return [...prevMsgs, {
@@ -813,12 +1111,14 @@ const ReplScreen: React.FC<ReplScreenProps> = ({ cray, initialPrompt }) => {
           if (now - lastThinkingUpdateRef.current >= 250) {
             lastThinkingUpdateRef.current = now;
             const thinkingId = `thinking-${_turn}`;
+            const streamingElapsed = thinkingStartRef.current > 0 ? (Date.now() - thinkingStartRef.current) / 1000 : 0;
             setMessages((prevMsgs) =>
               prevMsgs.map((m) => {
                 if (m.id === thinkingId) {
                   return {
                     ...m,
                     content: [{ type: 'thinking' as const, thinking: thinkingAccum, signature: '' }],
+                    _thinkingElapsed: streamingElapsed,
                   } as const as any;
                 }
                 return m;
@@ -828,26 +1128,19 @@ const ReplScreen: React.FC<ReplScreenProps> = ({ cray, initialPrompt }) => {
         }
       },
       onText(text, _turn) {
-        // Accumulate streaming text, add as assistant message every ~200 chars
-        const accKey = `stream-text-${_turn}`;
-        const prev = streamTextsRef.current[accKey] || '';
-        streamTextsRef.current[accKey] = prev + text;
-        const accumulated = streamTextsRef.current[accKey];
-        if (accumulated.length >= 200 || (text.includes('\n') && accumulated.trim())) {
-          const id = `msg-${accKey}`;
-          setMessages((prevMsgs) => {
-            if (prevMsgs.some((m) => m.id === id)) return prevMsgs;
-            return [...prevMsgs, {
-              role: 'assistant' as const,
-              id,
-              timestamp: Date.now(),
-              model: '',
-              stopReason: 'end_turn' as any,
-              usage: { inputTokens: 0, outputTokens: 0 },
-              content: [{ type: 'text' as const, text: accumulated }],
-            }];
-          });
-          delete streamTextsRef.current[accKey];
+        // Accumulate text in ref (always captured, no data loss).
+        streamTextRef.current += text;
+        // Throttle React state updates to ~500ms to minimize flickering.
+        // During verification, skip setStreamingText entirely — verification
+        // boilerplate is not useful to display live, and suppressing state
+        // updates eliminates the main source of re-renders in verify phase.
+        if (!streamThrottleRef.current) {
+          streamThrottleRef.current = setTimeout(() => {
+            streamThrottleRef.current = null;
+            if (!verifyingRef.current) {
+              setStreamingText(streamTextRef.current);
+            }
+          }, 500);
         }
       },
     };
@@ -870,7 +1163,7 @@ const ReplScreen: React.FC<ReplScreenProps> = ({ cray, initialPrompt }) => {
       }
     } finally {
       loadingRef.current = false; setLoading(false); setCancelling(false); setVerifying(false);
-      setThinking(false); setToolCount(0);
+      setThinking(false); 
       abortRef.current = null;
       setPermissionResolver(null as any);
     }
@@ -880,13 +1173,21 @@ const ReplScreen: React.FC<ReplScreenProps> = ({ cray, initialPrompt }) => {
   const onQueryEvent = useCallback((event: QueryEvent) => {
     switch (event.type) {
       case 'tool_start': {
-        setToolCount((prev) => prev + 1);
         const label = getToolDisplayName(event.toolName, event.input);
-        setToolProgresses((prev) => {
-          const next = new Map(prev);
-          next.set(event.toolId, { name: event.toolName, input: event.input, label, status: 'running' });
-          return next;
-        });
+        // Write to ref immediately, flush to React state via throttle
+        toolProgressBufRef.current.set(event.toolId, { name: event.toolName, input: event.input, label, status: 'running' });
+        if (!toolProgressThrottleRef.current) {
+          toolProgressThrottleRef.current = setTimeout(() => {
+            toolProgressThrottleRef.current = null;
+            flushToolProgress();
+          }, 200);
+        }
+
+        // ── Capture TodoWrite plan items for inline display ──
+        if (event.toolName === 'TodoWrite') {
+          const todos = (event.input as any)?.todos;
+          if (Array.isArray(todos)) setPlanItems(todos);
+        }
 
         // ── Store tool input in ref (fresh data, no stale closure) ──
         toolInputsRef.current.set(event.toolId, { ...event.input });
@@ -960,14 +1261,11 @@ const ReplScreen: React.FC<ReplScreenProps> = ({ cray, initialPrompt }) => {
           }
         }
 
-        setToolProgresses((prev) => {
-          const next = new Map(prev);
-          const tp = next.get(event.toolId);
-          if (tp) {
-            next.set(event.toolId, { ...tp, status: event.isError ? 'error' : 'done', diff: diffResult });
-          }
-          return next;
-        });
+        // Update buffered ref — throttle will flush to React state ~200ms later.
+        // NO immediate flushToolProgress() here — that would force a full dynamic-zone
+        // re-render on EVERY tool call, causing flickering in long-running tasks.
+        const storedInput = toolInputsRef.current.get(event.toolId) ?? {};
+        toolProgressBufRef.current.set(event.toolId, { name: event.toolName, input: storedInput, label: getToolDisplayName(event.toolName, storedInput), status: event.isError ? 'error' : 'done', diff: diffResult });
         break;
       }
 
@@ -1069,47 +1367,41 @@ const ReplScreen: React.FC<ReplScreenProps> = ({ cray, initialPrompt }) => {
           files,
           description: files.length > 0
             ? `${files.length} file${files.length > 1 ? 's' : ''} modified`
-            : 'Analysis complete',
+            : '',
           duration: durationStr,
           totalTurns: (event as any).totalTurns ?? undefined,
+          totalInputTokens: (event as any).totalInputTokens,
+          totalOutputTokens: (event as any).totalOutputTokens,
           thinkingElapsed: thoughtFor,
         });
+        // Set done stats for StatusLine (elapsed + token count)
+        const doneEventAny = event as any;
+        const elMs = doneEventAny.elapsedMs ?? 0;
+        const toks = (doneEventAny.totalInputTokens ?? 0) + (doneEventAny.totalOutputTokens ?? 0);
+        setDoneStats({ elapsed: elMs, tokens: toks });
         touchedFilesRef.current = new Map();
-
-        // Flush any short streaming text not yet displayed (<200 chars threshold in onText)
-        const flushKeys = Object.keys(streamTextsRef.current);
-        if (flushKeys.length > 0) {
-          setMessages((prev) => {
-            let updated = [...prev];
-            for (const k of flushKeys) {
-              const text = streamTextsRef.current[k]?.trim();
-              if (text) {
-                const exists = updated.some((m) => m.id === `msg-stream-text-final-${k}`);
-                if (!exists) {
-                  updated.push({
-                    role: 'assistant' as const,
-                    id: `msg-stream-text-final-${k}`,
-                    timestamp: Date.now(),
-                    model: '',
-                    stopReason: 'end_turn' as any,
-                    usage: { inputTokens: 0, outputTokens: 0 },
-                    content: [{ type: 'text' as const, text }],
-                  });
-                }
-              }
-              delete streamTextsRef.current[k];
-            }
-            return updated;
-          });
+        // Cancel any pending throttle and clear streaming text — static zone takes over
+        if (streamThrottleRef.current) {
+          clearTimeout(streamThrottleRef.current);
+          streamThrottleRef.current = null;
         }
-
-        // Clear all live tool progress
+        // Cancel tool progress throttle and flush final state
+        if (toolProgressThrottleRef.current) {
+          clearTimeout(toolProgressThrottleRef.current);
+          toolProgressThrottleRef.current = null;
+        }
+        // Flush final tool progress state before clearing
+        flushToolProgress();
+        setStreamingText(null);
+        streamTextRef.current = '';
+        toolProgressBufRef.current = new Map();
         setToolProgresses(new Map());
+        setPlanItems(null);
         const newMsgs = event.messages;
         const realMsgs = newMsgs.filter((m) => m.role === 'assistant' || m.role === 'user');
         setMessages((prev) => {
           const cleaned = prev.filter(
-            (m) => !m.id.startsWith('tool-') && !m.id.startsWith('tr-') && !m.id.startsWith('msg-stream-text-') && !m.id.startsWith('thinking-') && !m.id.startsWith('msg-stream-text-final-'),
+            (m) => !m.id.startsWith('tool-') && !m.id.startsWith('tr-') && !m.id.startsWith('thinking-'),
           );
           const ids = new Set(cleaned.map((m) => m.id));
           return [...cleaned, ...realMsgs.filter((m) => !ids.has(m.id))];
@@ -1199,7 +1491,7 @@ const ReplScreen: React.FC<ReplScreenProps> = ({ cray, initialPrompt }) => {
     }
 
     // Slash commands
-    if (val.startsWith('/')) {
+    if (isSingleSlash(val)) {
       if (val === '/exit' || val === '/quit' || val === '/q') { handleForceExit(); return; }
       cray.executeCommand(val).then((r) => {
         if (r.message) setMessages((p) => [...p, { role: 'system', id: `sys-${Date.now()}`, timestamp: Date.now(), content: r.message }]);
@@ -1224,8 +1516,11 @@ const ReplScreen: React.FC<ReplScreenProps> = ({ cray, initialPrompt }) => {
   // Stable arrays for Static and dynamic sections — prevents Ink reconciler
   // from re-rendering all Static children on every keystroke.
   const staticItemKeys = useMemo(
-    () => ['cray-logo-header', ...messages.filter(m => !m.id.startsWith('thinking-')).map(m => m.id)],
-    [messages],
+    () => [
+      ...(showWelcome ? ['cray-logo-header'] : []),
+      ...messages.filter(m => !m.id.startsWith('thinking-')).map(m => m.id),
+    ],
+    [messages, showWelcome],
   );
   const thinkingMsgs = useMemo(
     () => messages.filter(m => m.id.startsWith('thinking-')),
@@ -1253,20 +1548,35 @@ const ReplScreen: React.FC<ReplScreenProps> = ({ cray, initialPrompt }) => {
 
   return (
     <Box flexDirection="column" padding={1}>
-      {/* ─── STATIC ZONE — everything in Static so order is preserved ─── */}
-      {/* Thinking messages are excluded — they render dynamically below for live updates */}
-      <Static items={staticItemKeys}>
+      {/* ─── STATIC ZONE — history in Static buffer, no re-render on keystroke ─── */}
+      {/* Thinking messages excluded — they render dynamically below for live updates */}
+      <Static key={`static-${refreshEpoch}`} items={staticItemKeys}>
         {(key: string) => {
           if (key === 'cray-logo-header') {
             return (
               <Box key="cray-logo-header" flexDirection="column" marginBottom={1}>
                 <Text color="#6C5CE7">{WELCOME_MESSAGE}</Text>
-                <Box><Text dimColor>{"─".repeat(Math.max(4, contentWidth))}</Text></Box>
+                <Box width={contentWidth} overflowX="hidden"><Text dimColor>{'─'.repeat(Math.max(4, contentWidth))}</Text></Box>
               </Box>
             );
           }
           const msg = messages.find(m => m.id === key);
           if (!msg) return null;
+
+          // Skip empty assistant messages (all tool_use/thinking blocks hidden in compact mode)
+          // and tool_result-only user messages — they'd produce blank lines from empty wrappers.
+          const isToolResultMsg = msg.role === 'user' && Array.isArray(msg.content) && (msg.content as any[])[0]?.type === 'tool_result';
+          const hasUserText = msg.role === 'user' && !isToolResultMsg && (
+            typeof msg.content === 'string'
+              ? msg.content.trim().length > 0
+              : (msg.content as any[]).some((c: any) => c.type === 'text' && String(c.text ?? '').trim())
+          );
+          const assistantContent = msg.role === 'assistant'
+            ? renderAssistantContent(msg.content, msg, thinkingExpanded, true)
+            : null;
+          const hasAssistantContent = assistantContent && assistantContent.some(Boolean);
+          if ((msg.role === 'assistant' && !hasAssistantContent) || (isToolResultMsg && !hasUserText)) return null;
+
           return (
             <Box key={key} flexDirection="column" marginBottom={1}>
               {msg.role === 'user' && (
@@ -1285,11 +1595,11 @@ const ReplScreen: React.FC<ReplScreenProps> = ({ cray, initialPrompt }) => {
                   )}
                 </Box>
               )}
-              {msg.role === 'assistant' &&
+              {hasAssistantContent && (
                 <>
-                  {renderAssistantContent(msg.content, msg, thinkingExpanded)}
+                  {assistantContent}
                 </>
-              }
+              )}
               {msg.role === 'user' && Array.isArray(msg.content) && (msg.content as any[])[0]?.type === 'tool_result' &&
                 <Box marginLeft={2}>
                   {renderToolResult(msg.content)}
@@ -1302,8 +1612,8 @@ const ReplScreen: React.FC<ReplScreenProps> = ({ cray, initialPrompt }) => {
                   </Text>
                 </Box>
               )}
-              {/* Model · timestamp: only on the LAST assistant message, right-aligned, dimmed */}
-              {msg.role === 'assistant' && msg.model && msg.timestamp && (
+              {/* Model · timestamp: only shown when info expanded (Ctrl+O) */}
+              {msg.role === 'assistant' && msg.model && msg.timestamp && thinkingExpanded && (
                 <Box flexDirection="row" justifyContent="flex-end" marginTop={1}>
                   <Text color={CRAY_THEME.dimmed}>
                     {msg.model.split('-').slice(1).join('-')} · {new Date(msg.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
@@ -1348,10 +1658,10 @@ const ReplScreen: React.FC<ReplScreenProps> = ({ cray, initialPrompt }) => {
         </Box>
       )}
 
-      {/* Tool progress — live tool calls during execution */}
+      {/* Tool progress — live tool calls during execution (show last 20 only) */}
       {toolProgresses.size > 0 && (
         <Box flexDirection="column" marginBottom={1}>
-          {Array.from(toolProgresses.values()).map((tp, i) => (
+          {Array.from(toolProgresses.values()).slice(-20).map((tp, i) => (
             <ToolCallBlock
               key={i}
               toolName={tp.name}
@@ -1364,17 +1674,59 @@ const ReplScreen: React.FC<ReplScreenProps> = ({ cray, initialPrompt }) => {
         </Box>
       )}
 
+      {/* ─── PROCESSING ANIMATION — typewriter effect above thinking ─── */}
+      <ThinkingSpinner visible={thinking && loading} />
+
       {/* ─── DYNAMIC THINKING — live thinking with elapsed/token, below tool progress ─── */}
+      {/* Updates come via onThinking callback → setMessages (~250ms). No local ticker needed. */}
       {thinkingMsgs.map(msg => (
         <Box key={msg.id} flexDirection="column" marginBottom={1}>
           {renderAssistantContent(msg.content, msg, thinkingExpanded)}
         </Box>
       ))}
 
-      {/* Persistent diff blocks — shown during execution, hidden after summary replaces them */}
+      {/* ─── PLAN ITEMS — TodoWrite plan list shown during execution ─── */}
+      {planItems && planItems.length > 0 && loading && (
+        <Box flexDirection="column" marginBottom={1} marginLeft={2}>
+          {planItems.map((item, i) => {
+            const isDone = item.status === 'completed';
+            const isInProgress = item.status === 'in_progress';
+            return (
+              <Box key={i}>
+                <Box minWidth={2}>
+                  <Text color={isDone ? '#00B894' : isInProgress ? '#6C5CE7' : '#636e72'}>
+                    {isDone ? '✔' : isInProgress ? '⠋' : '○'}
+                  </Text>
+                </Box>
+                <Text
+                  dimColor={!isInProgress && !isDone}
+                  color={isDone ? '#00B894' : isInProgress ? '#6C5CE7' : undefined}
+                  strikethrough={isDone}
+                >
+                  {item.content || item.name || ''}
+                </Text>
+                {isInProgress && <Text color="#6C5CE7"> …</Text>}
+              </Box>
+            );
+          })}
+        </Box>
+      )}
+
+
+      {/* ─── LIVE STREAMING TEXT — dynamic zone, cleared at done when real message enters Static ─── */}
+      {/* Suppressed during verification — verification boilerplate isn't useful to see live,
+          and hiding it eliminates the main source of re-renders during the verify phase. */}
+      {streamingText && !verifying && (
+        <Box flexDirection="row" marginBottom={1}>
+          <Box minWidth={2}><Text color={CRAY_THEME.text}>{BLACK_CIRCLE}</Text></Box>
+          <Text>{streamingText}</Text>
+        </Box>
+      )}
+
+      {/* Persistent diff blocks — shown during execution, hidden after summary replaces them (show last 8 only) */}
       {diffBlocks.length > 0 && !(taskSummary && !loading) && (
         <Box flexDirection="column" marginBottom={1}>
-          {diffBlocks.map((db) => (
+          {diffBlocks.slice(-8).map((db) => (
             <DiffBlock
               key={db.id}
               diff={db.diff}
@@ -1395,20 +1747,12 @@ const ReplScreen: React.FC<ReplScreenProps> = ({ cray, initialPrompt }) => {
         />
       )}
 
-      {/* Folded previous task summary — persists during the next query */}
-      {prevTaskSummaryRef.current && (
-        <Box flexDirection="column" marginBottom={1}>
-          <Box marginLeft={2} marginBottom={1}>
-            <Box minWidth={2}><Text color={CRAY_THEME.success}>{BLACK_CIRCLE}</Text></Box>
-            <Text dimColor italic>
-              {prevTaskSummaryRef.current.description || 'Analysis complete'}
-              {prevTaskSummaryRef.current.duration ? `  (${prevTaskSummaryRef.current.duration})` : ''}
-            </Text>
-          </Box>
-          <Box marginLeft={2} marginBottom={1}>
-            <Text dimColor>{'─'.repeat(Math.max(4, contentWidth))}</Text>
-          </Box>
-        </Box>
+      {/* Folded previous task summary — single dim line, no margins */}
+      {prevTaskSummaryRef.current?.description && (
+        <Box><Text dimColor italic>
+          {prevTaskSummaryRef.current.description}
+          {prevTaskSummaryRef.current.duration ? `  (${prevTaskSummaryRef.current.duration})` : ''}
+        </Text></Box>
       )}
 
       {/* Task summary — shown after completion with embedded code change diffs */}
@@ -1420,12 +1764,14 @@ const ReplScreen: React.FC<ReplScreenProps> = ({ cray, initialPrompt }) => {
         />
       )}
 
-      {/* Status line: spinner + typewriter label */}
-      <Box height={1}>
-        <Text color="#6C5CE7">
-          {loading || verifying || cancelling ? `${spinner} ${visibleText}` : ' '}
-        </Text>
-      </Box>
+      {/* Status line: standalone component with internal 100ms timer.
+          Isolated so spinner ticks don't re-render the entire ReplScreen. */}
+      <StatusLine
+        loading={loading}
+        verifying={verifying}
+        cancelling={cancelling}
+        doneStats={doneStats}
+      />
 
       {/* Isolated InputArea — keystrokes only re-render this subtree */}
       <InputArea
@@ -1443,6 +1789,7 @@ const ReplScreen: React.FC<ReplScreenProps> = ({ cray, initialPrompt }) => {
         onTogglePermission={() => setPermissionMode(prev => nextPermissionMode(prev))}
         onSideQuestion={(val) => { push(val); submitSideQuestion(extractBtwQuestion(val) || ''); }}
         onForceExit={handleForceExit}
+        onSuggestionsClosed={handleForceRefresh}
         permissionMode={permissionMode}
         history={history}
         histIdx={histIdx}
@@ -1468,17 +1815,22 @@ function getToolDisplayName(name: string, input: any): string {
   switch (name) {
     case 'read': {
       const fp = String(input?.file_path ?? '');
-      return fp.split(/[/\\\\]/).pop() || 'file';
+      const offset = input?.offset;
+      const limit = input?.limit;
+      let lineInfo = '';
+      if (offset != null) {
+        lineInfo = limit != null ? `  L${offset}-${offset + limit}` : `  L${offset}+`;
+      }
+      return (fp || 'file') + lineInfo;
     }
     case 'write': {
       const fp = String(input?.file_path ?? '');
-      return fp.split(/[/\\\\]/).pop() || 'file';
+      return fp || 'file';
     }
     case 'edit': {
       const fp = String(input?.file_path ?? '');
-      const fn = fp.split(/[/\\\\]/).pop() || 'file';
       const old = String(input?.old_string ?? '').replace(/\n/g, ' ').slice(0, 30);
-      return old ? `${fn}: "${old}"` : fn;
+      return old ? `${fp}: "${old}"` : (fp || 'file');
     }
     case 'bash': {
       let cmd = String(input?.command ?? '').replace(/\n/g, '; ');
@@ -1523,6 +1875,7 @@ function renderAssistantContent(
   content: any,
   msg: any,
   thinkingExpanded: boolean,
+  hideExtras?: boolean,
 ): React.ReactNode[] {
   const blocks = Array.isArray(content) ? (content as any[]) : [];
   const nodes: React.ReactNode[] = [];
@@ -1531,14 +1884,14 @@ function renderAssistantContent(
     const b = blocks[i];
 
     if (b.type === 'thinking') {
+      // In compact mode (static history, not expanded), hide thinking blocks.
+      // Press Ctrl+O to expand and reveal them.
+      if (hideExtras && !thinkingExpanded) continue;
+
       const msgElapsed = (msg as any)._thinkingElapsed as number | undefined;
       const thinkingSummary = (msg as any)._thinkingSummary as string | undefined;
-      let elapsed: number | undefined;
-      if (msgElapsed != null) {
-        elapsed = msgElapsed;
-      } else if ((msg as any)._thinkingStart) {
-        elapsed = (Date.now() - (msg as any)._thinkingStart) / 1000;
-      }
+      // Elapsed is computed in onThinking callback and stored on the message.
+      // NO Date.now() here — it would change on every render, defeating React.memo.
 
       // Show thinking summary before the thinking block (Claude Code style)
       if (thinkingSummary) {
@@ -1559,7 +1912,7 @@ function renderAssistantContent(
           key={`t-${i}`}
           thinking={b.thinking ?? ''}
           expanded={thinkingExpanded}
-          elapsed={elapsed}
+          elapsed={msgElapsed}
         />
       );
       continue;
@@ -1568,8 +1921,8 @@ function renderAssistantContent(
     if (b.type === 'text') {
       const text = b.text?.trim();
       if (!text) continue;
-      // Skip empty/placeholder text like "(Verification completed…)" — they're noise
-      if (text === 'Verification completed.' || text === 'Verification complete') continue;
+      // Skip verification/status placeholders — they're noise in the final output
+      if (/^Verification\s*(completed|complete|done|passed|ok)\.?$/i.test(text)) continue;
 
       nodes.push(
         <Box key={`x-${i}`} flexDirection="row">
@@ -1585,6 +1938,10 @@ function renderAssistantContent(
     }
 
     if (b.type === 'tool_use') {
+      // Hide tool execution records in compact mode.
+      // Press Ctrl+O to expand and reveal them.
+      if (hideExtras && !thinkingExpanded) continue;
+
       const status = (msg as any)._toolStatus || 'done';
       const label = (msg as any)._toolLabel || getToolDisplayName(b.name, b.input) || b.name;
       nodes.push(
@@ -1655,6 +2012,22 @@ function extractPastedImage(input: string): string | null {
 export default ReplScreen;
 
 export function mountReplScreen(cray: CrayCode, initialPrompt?: string) {
-  const { unmount } = render(React.createElement(ReplScreen, { cray, initialPrompt }), { exitOnCtrlC: false });
+  // `clear` (Ink's erase-tracker reset) only exists after render() returns, so
+  // capture it in a closure the component can reach via onForceRefresh.
+  let inkClear: (() => void) | null = null;
+  const { unmount, clear } = render(React.createElement(ReplScreen, {
+    cray,
+    initialPrompt,
+    onForceRefresh: () => {
+      try {
+        inkClear?.();
+        // Wipe the screen and home the cursor. The component's refreshEpoch
+        // bump remounts <Static>, so Ink re-emits the full static + dynamic
+        // frame from the top — scrubbing any residual from the erase path.
+        (globalThis as any).process?.stdout?.write('\x1b[2J\x1b[3J\x1b[H');
+      } catch { /* ignore */ }
+    },
+  }), { exitOnCtrlC: false });
+  inkClear = clear;
   return { unmount };
 }

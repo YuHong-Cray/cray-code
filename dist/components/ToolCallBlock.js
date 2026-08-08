@@ -50,22 +50,25 @@ function getToolLabel(name, input) {
         case 'view':
         case 'cat': {
             const fp = String(input.file_path ?? '');
-            const fn = fp.split(/[/\\]/).pop() || fp;
-            return fn;
+            const offset = input.offset;
+            const limit = input.limit;
+            let lineInfo = '';
+            if (offset != null) {
+                lineInfo = limit != null ? `  L${offset}-${Number(offset) + Number(limit)}` : `  L${offset}+`;
+            }
+            return (fp || 'file') + lineInfo;
         }
         case 'write':
         case 'create': {
             const fp = String(input.file_path ?? '');
-            const fn = fp.split(/[/\\]/).pop() || fp;
-            return fn;
+            return fp || 'file';
         }
         case 'edit':
         case 'modify':
         case 'replace': {
             const fp = String(input.file_path ?? '');
-            const fn = fp.split(/[/\\]/).pop() || fp;
             const old = String(input.old_string ?? '').replace(/\n/g, '↵').slice(0, 60);
-            return `${fn} — "${old}"`;
+            return `${fp || 'file'} — "${old}"`;
         }
         case 'bash':
         case 'shell':

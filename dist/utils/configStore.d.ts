@@ -5,7 +5,7 @@
  * Stores provider, model, API key, and preferences across sessions.
  */
 export interface CrayConfig {
-    /** LLM provider: 'anthropic' | 'openai' | 'ollama' | 'custom' */
+    /** LLM provider: 'deepseek' | 'openai' | 'ollama' | 'custom' */
     provider: string;
     /** Model name (e.g., 'claude-sonnet-4-6', 'gpt-4o', 'llama3.1') */
     model: string;

@@ -17,7 +17,7 @@
 
 import { EventEmitter } from 'events';
 import type { ToolDef, ToolUseContext, MCPClientInfo, SkillInfo, AgentDefinitionInfo } from './Tool.js';
-import type { Message } from './types/message.js';
+import type { Message, ContentBlock } from './types/message.js';
 import type { PermissionMode, ToolPermissionContext } from './types/permission.js';
 import { getDefaultPermissionContext } from './types/permission.js';
 import type { AppState } from './state/AppState.js';
@@ -43,7 +43,7 @@ export interface CrayCodeOptions {
   /** Working directory */
   cwd?: string;
 
-  /** LLM provider (anthropic|openai|ollama|openrouter|deepseek|custom) */
+  /** LLM provider (openai|ollama|openrouter|deepseek|custom) */
   provider?: string;
 
   /** Model to use */
@@ -101,8 +101,8 @@ export class CrayCode extends EventEmitter {
 
     this.options = {
       cwd: options.cwd ?? process.cwd(),
-      provider: options.provider ?? 'anthropic',
-      model: options.model ?? process.env.CRAY_MODEL ?? 'claude-sonnet-4-6',
+      provider: options.provider ?? 'deepseek',
+      model: options.model ?? process.env.CRAY_MODEL ?? 'deepseek-v4-flash',
       apiKey: options.apiKey ?? process.env.CRAY_API_KEY ?? '',
       baseUrl: options.baseUrl ?? '',
       permissionMode: options.permissionMode ?? 'default',
@@ -258,6 +258,8 @@ export class CrayCode extends EventEmitter {
       systemPrompt?: string;
       isSubAgent?: boolean;
       allowedTools?: string[];
+      /** Pre-built content blocks (for file/image attachments) */
+      userContent?: string | ContentBlock[];
     },
   ): Promise<{
     messages: Message[];
@@ -288,6 +290,7 @@ export class CrayCode extends EventEmitter {
       isSubAgent: options?.isSubAgent ?? false,
       maxTurns: this.options.maxTurns,
       accumulated: true,
+      userContent: options?.userContent,
     })) {
       if (event.type === 'done') {
         messages.push(...event.messages);

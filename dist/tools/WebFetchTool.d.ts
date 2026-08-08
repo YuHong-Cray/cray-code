@@ -1,5 +1,7 @@
 /**
  * WebFetchTool — Fetch and process web content for Cray Code.
+ *
+ * Security: blocks private/internal IP ranges to prevent SSRF.
  */
 import { z } from 'zod';
 import { type ToolDef } from '../Tool.js';

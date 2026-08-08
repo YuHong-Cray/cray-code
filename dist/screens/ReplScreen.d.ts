@@ -13,6 +13,7 @@ import type { CrayCode } from '../cray.js';
 interface ReplScreenProps {
     cray: CrayCode;
     initialPrompt?: string;
+    onForceRefresh?: () => void;
 }
 declare const ReplScreen: React.FC<ReplScreenProps>;
 export default ReplScreen;

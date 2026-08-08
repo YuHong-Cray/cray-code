@@ -89,6 +89,10 @@ export interface DoneEvent {
     totalTurns: number;
     /** Total elapsed time in milliseconds (from start to done) */
     elapsedMs?: number;
+    /** Total input tokens across all turns */
+    totalInputTokens?: number;
+    /** Total output tokens across all turns */
+    totalOutputTokens?: number;
 }
 export interface PermissionAskEvent {
     type: 'permission_ask';

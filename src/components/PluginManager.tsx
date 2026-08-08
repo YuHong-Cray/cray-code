@@ -60,8 +60,8 @@ function loadMarketplacesConfig(): Record<string, { source: string; description:
 }
 
 function saveMarketplacesConfig(cfg: Record<string, any>): void {
-  mkdirSync(join(osHomedir(), '.cray'), { recursive: true });
-  writeFileSync(MARKETPLACES_FILE, JSON.stringify(cfg, null, 2), 'utf-8');
+  mkdirSync(join(osHomedir(), '.cray'), { recursive: true, mode: 0o700 });
+  writeFileSync(MARKETPLACES_FILE, JSON.stringify(cfg, null, 2), { encoding: 'utf-8', mode: 0o600 });
 }
 
 /** Known public marketplaces */
@@ -433,7 +433,7 @@ export const PluginManager: React.FC<Props> = ({ onDone }) => {
           <Text dimColor>{activeTab === 'installed' ? `${filtered.length}/${plugins.length}` : `${filtered.length}`}</Text>
         </Box>
       </Box>
-      <Box><Text dimColor>{'─'.repeat(58)}</Text></Box>
+      <Box overflowX="hidden"><Text dimColor>{'─'.repeat(58)}</Text></Box>
 
       {/* ── Controls bar ─────────────────────────────────────── */}
       <Box marginBottom={1} marginTop={0}>

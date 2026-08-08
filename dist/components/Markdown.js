@@ -95,7 +95,7 @@ function renderToken(token, key, ctx = {}) {
             return (_jsx(Box, { flexDirection: "column", marginBottom: 1, children: listToken.items.map((item, i) => (_jsxs(Box, { marginBottom: 1, children: [_jsx(Text, { dimColor: ctx.dimColor, children: '  · ' }), _jsx(Box, { flexDirection: "column", children: item.tokens?.map((t, j) => renderToken(t, j, ctx)) })] }, i))) }, key));
         }
         case 'hr':
-            return (_jsx(Box, { children: _jsx(Text, { dimColor: true, children: '─'.repeat(80) }) }, key));
+            return (_jsx(Box, { overflowX: "hidden", children: _jsx(Text, { dimColor: true, children: '─'.repeat(80) }) }, key));
         case 'space':
             return null;
         case 'html': {

@@ -86,7 +86,7 @@ export async function* query(input) {
     // Validate API key
     if (!apiKey && provider !== 'ollama') {
         yield { type: 'error', message: 'No API key configured. Run `cray --setup` first.' };
-        yield doneEvent(messages, 0, startTime);
+        yield doneEvent(messages, 0, startTime, 0, 0);
         return;
     }
     // Build tool pool
@@ -151,13 +151,13 @@ export async function* query(input) {
         // Turn limit
         if (turnCount >= maxTurns) {
             yield { type: 'error', message: `Max turns (${maxTurns}) reached.` };
-            yield doneEvent(messages, turnCount, startTime);
+            yield doneEvent(messages, turnCount, startTime, totalIn, totalOut);
             return;
         }
         // Token budget
         if (totalOut > MAX_TOTAL_OUTPUT_TOKENS) {
             yield { type: 'error', message: `Token budget exceeded (${totalOut} output tokens).` };
-            yield doneEvent(messages, turnCount, startTime);
+            yield doneEvent(messages, turnCount, startTime, totalIn, totalOut);
             return;
         }
         // Abort check
@@ -331,7 +331,7 @@ export async function* query(input) {
             catch (err) {
                 if (err.name === 'AbortError') {
                     yield { type: 'cancelled', message: 'Cancelled by user.' };
-                    yield doneEvent(messages, turnCount, startTime);
+                    yield doneEvent(messages, turnCount, startTime, totalIn, totalOut);
                     return;
                 }
                 // ── Token overflow recovery (Claude Code pattern) ──────────────
@@ -372,12 +372,12 @@ export async function* query(input) {
                 }
                 context.logDebug?.(`[LLM Error] ${err.message}`);
                 yield { type: 'error', message: `LLM API call failed: ${err.message.slice(0, 300)}` };
-                yield doneEvent(messages, turnCount, startTime);
+                yield doneEvent(messages, turnCount, startTime, totalIn, totalOut);
                 return;
             }
         }
         if (!resp) {
-            yield doneEvent(messages, turnCount, startTime);
+            yield doneEvent(messages, turnCount, startTime, totalIn, totalOut);
             return;
         }
         totalIn += resp.usage.inputTokens;
@@ -391,7 +391,7 @@ export async function* query(input) {
         }
         if (lowOutputStreak >= MAX_LOW_OUTPUT_TURNS) {
             yield { type: 'error', message: `Model stopped producing output (${MAX_LOW_OUTPUT_TURNS} empty turns). Forcing exit.` };
-            yield doneEvent(messages, turnCount, startTime);
+            yield doneEvent(messages, turnCount, startTime, totalIn, totalOut);
             return;
         }
         // ── max_tokens escalation (Claude Code pattern) ────────────────────
@@ -506,18 +506,11 @@ export async function* query(input) {
                 }
                 const verifyMsg = [
                     '(Verification step)',
-                    'You just made changes. Verify your work using tools before concluding:',
-                    '  - Re-read changed files to confirm edits are correct',
-                    '  - Run terminal commands to check imports (e.g. python -c "import pygame")',
-                    '',
-                    'IMPORTANT: Do NOT run GUI apps, games, or anything that opens a window.',
-                    'Only run terminal-based checks like python -c imports and file reads.',
-                    '',
-                    'IMPORTANT: After verification, CLEAN UP any temporary test files you created',
-                    'during this step (e.g., check_*.py, test_*.py, verify_*.py). Delete them using',
-                    'rm/remove commands. Do NOT leave test artifacts on disk.',
-                    '',
-                    'If issues found, fix them immediately. Then confirm and present the result.',
+                    'Quickly verify your changes:',
+                    '  - Run terminal checks (imports, syntax). Do NOT re-read files.',
+                    '  - Clean up any temporary test files.',
+                    '  - Then summarize what was done and present the result.',
+                    'Keep it short — one or two checks max.',
                 ].join('\n');
                 conversation.push({ role: 'user', content: verifyMsg });
                 messages.push({
@@ -583,7 +576,7 @@ export async function* query(input) {
                 totalInputTokens: totalIn,
                 totalOutputTokens: totalOut,
             };
-            yield doneEvent(messages, turnCount, startTime);
+            yield doneEvent(messages, turnCount, startTime, totalIn, totalOut);
             return;
         }
         // ── Tool calls detected ────────────────────────────────────────────
@@ -606,7 +599,7 @@ export async function* query(input) {
             });
             yield { type: 'turn_end', turn: turnCount, usage: resp.usage, totalInputTokens: totalIn, totalOutputTokens: totalOut };
             yield { type: 'verification', phase: 'done' };
-            yield doneEvent(messages, turnCount, startTime);
+            yield doneEvent(messages, turnCount, startTime, totalIn, totalOut);
             return;
         }
         // Build assistant message with tool calls
@@ -701,16 +694,28 @@ export async function* query(input) {
                         }
                     }
                 }
-                // Apply contextModifier
+                // Apply contextModifier (safe merge: prevent __proto__ / constructor pollution)
                 if (r.contextModifier) {
                     const modified = r.contextModifier(context);
-                    Object.assign(context.permissionContext, modified.permissionContext);
+                    // Sanitize before Object.assign — strip __proto__, constructor, prototype
+                    const sanitize = (obj) => {
+                        if (!obj || typeof obj !== 'object')
+                            return obj;
+                        const clean = Array.isArray(obj) ? [] : {};
+                        for (const key of Object.keys(obj)) {
+                            if (key === '__proto__' || key === 'constructor' || key === 'prototype')
+                                continue;
+                            clean[key] = obj[key];
+                        }
+                        return clean;
+                    };
+                    Object.assign(context.permissionContext, sanitize(modified.permissionContext));
                     if (modified.permissionContext !== context.permissionContext) {
                         toolPool = buildToolPool(modified.permissionContext);
                         providerTools = convertTools(toolPool);
                     }
                     if (modified.modelConfig !== context.modelConfig) {
-                        Object.assign(context.modelConfig, modified.modelConfig);
+                        Object.assign(context.modelConfig, sanitize(modified.modelConfig));
                     }
                     if (modified.planMode !== undefined) {
                         context.planMode = modified.planMode;
@@ -752,7 +757,7 @@ export async function* query(input) {
             totalOutputTokens: totalOut,
         };
     }
-    yield doneEvent(messages, turnCount, startTime);
+    yield doneEvent(messages, turnCount, startTime, totalIn, totalOut);
 }
 // ─── Helpers ──────────────────────────────────────────────────────────────
 function estimateConvTokens(conv) {
@@ -799,8 +804,8 @@ function buildCompactSummary(conv, keepIdx) {
     }
     return lines.join('\n');
 }
-function doneEvent(msgs, turns, startTime) {
-    return { type: 'done', messages: msgs, totalTurns: turns, elapsedMs: Date.now() - startTime };
+function doneEvent(msgs, turns, startTime, inputTokens, outputTokens) {
+    return { type: 'done', messages: msgs, totalTurns: turns, elapsedMs: Date.now() - startTime, totalInputTokens: inputTokens, totalOutputTokens: outputTokens };
 }
 function convertTools(tp) {
     return tp.map((t) => ({
@@ -886,7 +891,7 @@ export function historyToConversation(history, newPrompt) {
                 }
                 else if (block.type === 'thinking') {
                     // Preserve thinking blocks for providers that require
-                    // reasoning_content on subsequent turns (DeepSeek, Anthropic).
+                    // reasoning_content on subsequent turns (DeepSeek).
                     apiBlocks.push({ type: 'thinking', thinking: String(block.thinking ?? ''), signature: block.signature ?? '' });
                 }
                 else if (block.type === 'tool_use') {
@@ -1004,8 +1009,8 @@ export function historyToConversation(history, newPrompt) {
  * Truncate old tool results and large messages in the conversation BEFORE
  * each API call. `historyToConversation` only runs once at query() entry;
  * within the loop, tool results accumulate directly and must be capped
- * to prevent context overflow (DeepSeek returns HTTP 400, Anthropic
- * returns 400/413, OpenAI returns context_length_exceeded).
+ * to prevent context overflow (DeepSeek returns HTTP 400,
+ * OpenAI returns context_length_exceeded).
  *
  * Strategy: keep the last 6 messages intact (current turn chain), truncate
  * everything older to strict limits. This preserves the model's short-term

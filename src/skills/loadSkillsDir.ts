@@ -92,7 +92,7 @@ export async function loadSkillsFromDir(dir: string): Promise<SkillInfo[]> {
 
 export async function installSkill(source: string, projectRoot?: string): Promise<{ success: boolean; message: string; skillName?: string }> {
   const destDir = join(projectRoot ?? homedir(), '.cray', 'skills');
-  mkdirSync(destDir, { recursive: true });
+  mkdirSync(destDir, { recursive: true, mode: 0o700 });
 
   // Source is a URL (e.g., GitHub repo path) — try to fetch it
   if (source.startsWith('http://') || source.startsWith('https://')) {
@@ -126,7 +126,7 @@ export async function installSkill(source: string, projectRoot?: string): Promis
 
 export function createSkill(name: string, destDir?: string): { success: boolean; message: string } {
   const dir = destDir ?? join(homedir(), '.cray', 'skills', name);
-  mkdirSync(dir, { recursive: true });
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
   const template = [
     '---',
     `description: "${name} — custom skill"`,

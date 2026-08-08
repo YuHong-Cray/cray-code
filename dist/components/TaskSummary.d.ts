@@ -24,6 +24,10 @@ export interface TaskSummaryData {
     duration?: string;
     /** Total turns taken */
     totalTurns?: number;
+    /** Total input tokens across all turns */
+    totalInputTokens?: number;
+    /** Total output tokens across all turns */
+    totalOutputTokens?: number;
     /** Human-readable description of what was accomplished */
     description?: string;
     /** Thinking elapsed time in seconds (from thinking_done) */

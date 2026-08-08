@@ -1,0 +1,697 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Cray Code 多轮对话上下文管理 — 向量数据库方案评估</title>
+    <style>
+        :root {
+            --bg: #1e1e2e;
+            --surface: #282840;
+            --surface2: #313150;
+            --border: #3b3b5c;
+            --text: #e0e0f0;
+            --text-secondary: #a0a0c0;
+            --accent: #7c6ff0;
+            --accent-light: #9d8fff;
+            --green: #6fcf97;
+            --red: #eb5757;
+            --yellow: #f2c94c;
+            --blue: #56ccf2;
+            --orange: #f2994a;
+        }
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+
+        body {
+            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif;
+            background: var(--bg);
+            color: var(--text);
+            line-height: 1.7;
+            padding: 2rem 1rem;
+        }
+
+        .container {
+            max-width: 920px;
+            margin: 0 auto;
+        }
+
+        /* Header */
+        .header {
+            text-align: center;
+            padding: 3rem 1.5rem 2rem;
+            border-bottom: 2px solid var(--border);
+            margin-bottom: 2.5rem;
+        }
+        .header h1 {
+            font-size: 1.8rem;
+            font-weight: 700;
+            background: linear-gradient(135deg, var(--accent), var(--blue));
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+            background-clip: text;
+            margin-bottom: 0.5rem;
+        }
+        .header .meta {
+            color: var(--text-secondary);
+            font-size: 0.9rem;
+        }
+        .header .meta span {
+            display: inline-block;
+            margin: 0 0.75rem;
+        }
+
+        /* Message bubbles */
+        .message {
+            display: flex;
+            gap: 1rem;
+            margin-bottom: 1.5rem;
+            animation: fadeIn 0.3s ease;
+        }
+        @keyframes fadeIn {
+            from { opacity: 0; transform: translateY(8px); }
+            to { opacity: 1; transform: translateY(0); }
+        }
+
+        .message .avatar {
+            flex-shrink: 0;
+            width: 40px; height: 40px;
+            border-radius: 10px;
+            display: flex; align-items: center; justify-content: center;
+            font-size: 1.1rem;
+            font-weight: 600;
+            margin-top: 2px;
+        }
+
+        .message .body {
+            flex: 1;
+            min-width: 0;
+        }
+        .message .body .name {
+            font-size: 0.8rem;
+            font-weight: 600;
+            color: var(--text-secondary);
+            margin-bottom: 0.3rem;
+            letter-spacing: 0.3px;
+        }
+        .message .body .content {
+            background: var(--surface);
+            border-radius: 12px;
+            padding: 1rem 1.25rem;
+            font-size: 0.95rem;
+            border: 1px solid transparent;
+        }
+
+        /* User messages */
+        .message.user .avatar {
+            background: var(--accent);
+            color: #fff;
+        }
+        .message.user .content {
+            border-color: rgba(124, 111, 240, 0.25);
+        }
+
+        /* Assistant messages */
+        .message.assistant .avatar {
+            background: linear-gradient(135deg, #6c5ce7, #fd79a8);
+            color: #fff;
+        }
+        .message.assistant .content {
+            border-color: rgba(108, 92, 231, 0.15);
+        }
+
+        /* Thinking block */
+        .thinking-toggle {
+            background: var(--surface2);
+            border: 1px solid var(--border);
+            border-radius: 8px;
+            padding: 0.4rem 0.8rem;
+            font-size: 0.8rem;
+            color: var(--text-secondary);
+            cursor: pointer;
+            margin-bottom: 0.6rem;
+            display: inline-flex;
+            align-items: center;
+            gap: 0.4rem;
+            user-select: none;
+        }
+        .thinking-toggle:hover { border-color: var(--accent); }
+        .thinking-toggle::before { content: '💭'; }
+        .thinking-content {
+            display: none;
+            background: rgba(80, 70, 150, 0.15);
+            border-left: 3px solid var(--accent);
+            border-radius: 0 8px 8px 0;
+            padding: 0.8rem 1rem;
+            margin-bottom: 0.8rem;
+            font-size: 0.88rem;
+            color: var(--text-secondary);
+            white-space: pre-wrap;
+        }
+        .thinking-content.show { display: block; }
+
+        /* Code blocks */
+        .content pre {
+            background: #1a1a2e;
+            border-radius: 8px;
+            padding: 1rem;
+            margin: 0.8rem 0;
+            overflow-x: auto;
+            font-family: 'JetBrains Mono', 'Fira Code', 'Cascadia Code', consolas, monospace;
+            font-size: 0.85rem;
+            line-height: 1.5;
+            border: 1px solid var(--border);
+        }
+        .content code {
+            font-family: 'JetBrains Mono', 'Fira Code', 'Cascadia Code', consolas, monospace;
+            font-size: 0.85em;
+            background: rgba(124, 111, 240, 0.12);
+            padding: 0.1em 0.35em;
+            border-radius: 4px;
+        }
+        .content pre code {
+            background: none;
+            padding: 0;
+            border-radius: 0;
+        }
+
+        /* Tables */
+        .content table {
+            width: 100%;
+            border-collapse: collapse;
+            margin: 0.8rem 0;
+            font-size: 0.9rem;
+        }
+        .content th, .content td {
+            border: 1px solid var(--border);
+            padding: 0.6rem 0.8rem;
+            text-align: left;
+        }
+        .content th {
+            background: var(--surface2);
+            font-weight: 600;
+            color: var(--accent-light);
+        }
+        .content tr:nth-child(even) td {
+            background: rgba(255,255,255,0.02);
+        }
+
+        /* Inline tags */
+        .tag {
+            display: inline-block;
+            font-size: 0.75rem;
+            padding: 0.15em 0.6em;
+            border-radius: 4px;
+            font-weight: 600;
+            margin-right: 0.3em;
+        }
+        .tag.green { background: rgba(111,207,151,0.15); color: var(--green); }
+        .tag.red { background: rgba(235,87,87,0.15); color: var(--red); }
+        .tag.yellow { background: rgba(242,201,76,0.15); color: var(--yellow); }
+        .tag.blue { background: rgba(86,204,242,0.15); color: var(--blue); }
+        .tag.orange { background: rgba(242,153,74,0.15); color: var(--orange); }
+
+        /* Blockquote */
+        .content blockquote {
+            border-left: 3px solid var(--accent);
+            padding: 0.5rem 1rem;
+            margin: 0.8rem 0;
+            background: rgba(124,111,240,0.06);
+            border-radius: 0 8px 8px 0;
+            color: var(--text-secondary);
+        }
+
+        /* Lists */
+        .content ul, .content ol {
+            padding-left: 1.5rem;
+            margin: 0.5rem 0;
+        }
+        .content li { margin-bottom: 0.25rem; }
+
+        /* HR */
+        .content hr {
+            border: none;
+            height: 1px;
+            background: var(--border);
+            margin: 1.5rem 0;
+        }
+
+        /* Diagrams / ASCII art */
+        .diagram {
+            background: #1a1a2e;
+            border: 1px solid var(--border);
+            border-radius: 8px;
+            padding: 1rem 1.25rem;
+            margin: 0.8rem 0;
+            font-family: 'JetBrains Mono', 'Fira Code', 'Cascadia Code', consolas, monospace;
+            font-size: 0.82rem;
+            line-height: 1.6;
+            white-space: pre;
+            overflow-x: auto;
+        }
+
+        /* Conclusion box */
+        .conclusion-box {
+            background: linear-gradient(135deg, rgba(124,111,240,0.10), rgba(86,204,242,0.08));
+            border: 1px solid var(--accent);
+            border-radius: 12px;
+            padding: 1.25rem 1.5rem;
+            margin: 1rem 0;
+        }
+        .conclusion-box strong {
+            color: var(--accent-light);
+        }
+
+        /* Section heading inside content */
+        .content h2 {
+            font-size: 1.3rem;
+            margin: 1.5rem 0 0.8rem;
+            color: var(--accent-light);
+            border-bottom: 1px solid var(--border);
+            padding-bottom: 0.3rem;
+        }
+        .content h3 {
+            font-size: 1.1rem;
+            margin: 1.2rem 0 0.6rem;
+            color: var(--blue);
+        }
+        .content h4 {
+            font-size: 1rem;
+            margin: 1rem 0 0.4rem;
+            color: var(--text);
+        }
+
+        /* Paragraph spacing */
+        .content p { margin-bottom: 0.6rem; }
+        .content p:last-child { margin-bottom: 0; }
+
+        /* Strong emphasis */
+        .content strong { color: #fff; }
+
+        /* Conclusion highlight */
+        .highlight-yes { color: var(--green); font-weight: 600; }
+        .highlight-no { color: var(--red); font-weight: 600; }
+        .highlight-mid { color: var(--yellow); font-weight: 600; }
+
+        /* Scrollbar */
+        ::-webkit-scrollbar { width: 6px; height: 6px; }
+        ::-webkit-scrollbar-track { background: transparent; }
+        ::-webkit-scrollbar-thumb { background: var(--border); border-radius: 3px; }
+        ::-webkit-scrollbar-thumb:hover { background: var(--accent); }
+
+        /* Footer */
+        .footer {
+            text-align: center;
+            padding: 2rem 0;
+            border-top: 1px solid var(--border);
+            margin-top: 2rem;
+            color: var(--text-secondary);
+            font-size: 0.85rem;
+        }
+        .footer a { color: var(--accent-light); text-decoration: none; }
+        .footer a:hover { text-decoration: underline; }
+
+        @media (max-width: 640px) {
+            body { padding: 1rem 0.5rem; }
+            .header h1 { font-size: 1.3rem; }
+            .message .avatar { width: 32px; height: 32px; font-size: 0.9rem; }
+            .message .body .content { padding: 0.8rem 1rem; font-size: 0.9rem; }
+            .content pre { font-size: 0.78rem; padding: 0.7rem; }
+        }
+    </style>
+</head>
+<body>
+<div class="container">
+
+    <!-- HEADER -->
+    <div class="header">
+        <h1>Cray Code 多轮对话上下文管理 — 向量数据库方案评估</h1>
+        <div class="meta">
+            <span>📅 2026-06-24</span>
+            <span>🏷️ 架构分析 · 方案评估</span>
+        </div>
+    </div>
+
+    <!-- ============================================================ -->
+    <!-- MESSAGE 1: 用户提问 -->
+    <!-- ============================================================ -->
+    <div class="message user">
+        <div class="avatar">你</div>
+        <div class="body">
+            <div class="name">You</div>
+            <div class="content">
+                <p>你帮我查询一下 cray code 多轮对话的上下文是怎样管理的</p>
+            </div>
+        </div>
+    </div>
+
+    <!-- ============================================================ -->
+    <!-- MESSAGE 2: 助手回答上下文管理机制 -->
+    <!-- ============================================================ -->
+    <div class="message assistant">
+        <div class="avatar">🤖</div>
+        <div class="body">
+            <div class="name">Claude</div>
+            <div class="content">
+
+                <h2>Cray Code 多轮对话上下文管理机制</h2>
+
+                <h3>一、整体架构</h3>
+                <div class="diagram">用户输入 → processMessage() → query() 主循环 → LLM API → 工具执行 → 持久化
+                                  ↕
+                       上下文构建 (system prompt + 历史消息)
+                                  ↕
+                    自动压缩 / 手动 /compact 精简</div>
+
+                <h3>二、核心文件</h3>
+                <table>
+                    <tr><th>文件</th><th>职责</th></tr>
+                    <tr><td><code>src/query.ts</code></td><td><strong>主循环</strong> — 驱动每一轮对话：调用 LLM、执行工具、管理自动压缩、对话修复、token 升级</td></tr>
+                    <tr><td><code>src/context.ts</code></td><td><strong>系统提示词构建</strong> — 组装 git 信息、项目树、CRAY.md、记忆、技能等</td></tr>
+                    <tr><td><code>src/state/AppState.ts</code></td><td><strong>中心状态存储</strong> — 持有 <code>messages[]</code>、<code>conversationHistory[]</code> 等所有可变状态</td></tr>
+                    <tr><td><code>src/services/sessionStorage.ts</code></td><td><strong>磁盘持久化</strong> — JSONL 格式保存/加载会话</td></tr>
+                    <tr><td><code>src/services/compact.ts</code></td><td><strong>手动压缩</strong> — <code>/compact</code> 命令的处理</td></tr>
+                    <tr><td><code>src/services/memory.ts</code></td><td><strong>持久化记忆系统</strong> — Markdown 文件，按类型分类注入</td></tr>
+                    <tr><td><code>src/services/llm.ts</code></td><td><strong>LLM 调度</strong> — 统一流式接口 + Anthropic 提示缓存</td></tr>
+                </table>
+
+                <h3>三、消息存储方式</h3>
+                <p><strong>1. 内存中 — <code>AppState.messages: Message[]</code></strong></p>
+                <ul>
+                    <li>每次对话轮次依次追加：用户消息 → 助手消息(含 tool_use) → 工具结果</li>
+                    <li>通过 <code>setAppState(updater)</code> 不可变更新，<code>getStore().subscribe()</code> 监听变化</li>
+                </ul>
+                <p><strong>2. 磁盘上 — JSONL 文件</strong></p>
+                <ul>
+                    <li>路径：<code>~/.cray/projects/&lt;项目路径&gt;/&lt;sessionId&gt;.jsonl</code></li>
+                    <li>每行一个 JSON 对象，含 <code>type</code>(角色)、<code>uuid</code>、<code>parentUuid</code>、<code>timestamp</code>、<code>content</code>、<code>model</code>、<code>stopReason</code>、<code>usage</code></li>
+                    <li>通过 <strong>消息队列 + 100ms 批量刷盘</strong> 写入，进程退出时 <code>flushSessionStorageSync()</code> 同步刷完</li>
+                    <li>UUID 链式关联支持对话树重建</li>
+                    <li>最后会话指针存于 <code>~/.cray/last-session.json</code>，支持 <code>--continue</code> 恢复</li>
+                </ul>
+
+                <h3>四、消息积累与精简机制</h3>
+                <p>这是关键——<strong>每次 LLM 调用前都会执行压缩</strong>：</p>
+
+                <h4>1. 自动压缩 (<code>compactConversation()</code>)</h4>
+                <ul>
+                    <li><strong>保留最后 6 条消息</strong>完整不动</li>
+                    <li><strong>截断旧工具结果</strong> — 历史结果截断至 <strong>800 字符</strong>，近期结果 <strong>1500 字符</strong></li>
+                    <li><strong>截断异常大的文本块</strong> — 限制为最大结果长度的 2 倍</li>
+                    <li><strong>增量处理</strong> — 使用 <code>compactedUpTo</code> 索引避免重复处理</li>
+                </ul>
+
+                <h4>2. 自动压缩摘要</h4>
+                <p>当 <strong>估计 token 超过 36,000</strong> 时触发 (<code>AUTO_COMPACT_THRESHOLD</code>)：</p>
+                <ul>
+                    <li>将对话在 <code>max(len - 8, 4)</code> 处分割</li>
+                    <li>将早期消息替换为一个包含 <code>[CONTEXT COMPACTED]</code> 标签 + 简要摘要的 user 消息</li>
+                    <li>设置 <code>compacted = true</code> 防止反复压缩</li>
+                </ul>
+
+                <h4>3. 手动压缩 (<code>/compact</code>)</h4>
+                <ul>
+                    <li>将消息按用户消息分组为"轮次"</li>
+                    <li>默认保留最近 <strong>3 轮</strong>，早期轮次汇总为详细 Markdown 摘要</li>
+                    <li>估算方式：<code>总字符数 / 4</code></li>
+                </ul>
+
+                <h4>4. 工具结果截断</h4>
+                <ul>
+                    <li>新结果上限：<strong>8,000 字符</strong></li>
+                    <li>历史结果转换时上限：<strong>3,000 字符</strong></li>
+                    <li>循环压缩中：旧结果 800 字符，近期 1500 字符</li>
+                </ul>
+
+                <h3>五、Token 限制处理</h3>
+                <table>
+                    <tr><th>机制</th><th>阈值/行为</th></tr>
+                    <tr><td>自动压缩触发</td><td><strong>36,000 估计 tokens</strong></td></tr>
+                    <tr><td>输出 token 硬上限</td><td><strong>100,000</strong> — 超过则强制退出循环</td></tr>
+                    <tr><td>连续低输出次数</td><td><strong>3 次</strong>无文本/无工具调用/无思考 → 退出</td></tr>
+                    <tr><td><code>max_tokens</code> 升级</td><td>初次被截断 → 翻 4 倍 → 再翻倍(上限 65536) → 放弃</td></tr>
+                    <tr><td>API 重试</td><td>最多 10 次，指数退避 + 抖动</td></tr>
+                    <tr><td>token 溢出恢复</td><td>解析溢出错误，计算 <code>contextLimit - inputTokens - 1000</code> 作为新 max_tokens</td></tr>
+                </table>
+
+                <h3>六、对话结构修复 (<code>repairConversationStructure()</code>)</h3>
+                <ul>
+                    <li>剥离内部元数据（<code>caller</code>、<code>tool_reference</code>）</li>
+                    <li>合并连续 assistant 消息</li>
+                    <li>移除末尾无配对的 tool_use</li>
+                    <li>标准化 tool input 为 JSON 可序列化</li>
+                    <li><strong>DeepSeek 特殊处理</strong>：确保每个 assistant 消息都有 thinking 块</li>
+                </ul>
+
+                <h3>七、会话生命周期</h3>
+                <p><strong>初始化</strong> → <code>initialize()</code>:</p>
+                <ol>
+                    <li>创建 <code>AppState</code> + 新 <code>sessionId</code></li>
+                    <li>检查 <code>--resume-session-id</code> 或自动检测上次会话</li>
+                    <li>从 JSONL 加载消息 → 设置到 <code>AppState.messages</code> 和 <code>toolContext.messages</code></li>
+                    <li><code>buildContext()</code> 组装系统提示词（环境、git、项目树、CRAY.md、记忆、技能等）</li>
+                    <li>加载插件/技能/MCP、构建工具池</li>
+                </ol>
+                <p><strong>每轮对话</strong> → <code>query()</code> 生成器:</p>
+                <ol>
+                    <li><code>historyToConversation()</code> 将 <code>Message[]</code> 转为 API 格式</li>
+                    <li>自动压缩 + 结构修复 + 思考验证</li>
+                    <li>流式调用 LLM → 执行工具 → 结果回注</li>
+                    <li>工作工具使用后触发<strong>验证阶段</strong>（最多 3 轮）</li>
+                    <li>早期无工具响应则注入<strong>提示推动</strong></li>
+                </ol>
+                <p><strong>关闭</strong> → <code>shutdown()</code>:</p>
+                <ol>
+                    <li>刷写待写入会话数据</li>
+                    <li>保存最后会话指针</li>
+                    <li>清理临时文件</li>
+                    <li>断开 MCP 连接</li>
+                    <li>执行插件结束钩子</li>
+                </ol>
+
+                <h3>八、持久化记忆系统</h3>
+                <ul>
+                    <li>目录：<code>~/.cray/memory/</code>（全局）+ <code>&lt;项目&gt;/.cray/memory/</code>（项目级）</li>
+                    <li>类型：<code>user</code>（用户画像）、<code>project</code>（项目上下文）、<code>feedback</code>（偏好）、<code>reference</code>（外部引用）</li>
+                    <li>每次 <code>buildContext()</code> 时注入到系统提示词</li>
+                    <li>CRUD 工具：<code>saveMemory()</code>、<code>deleteMemory()</code>、<code>listMemories()</code></li>
+                </ul>
+
+                <h3>九、Anthropic 提示缓存</h3>
+                <ul>
+                    <li>系统提示词始终添加 <code>cache_control</code></li>
+                    <li>最后 2 条消息的最后内容块添加缓存断点</li>
+                    <li>最后一个工具定义也添加缓存断点</li>
+                </ul>
+
+                <blockquote><strong>总结</strong>：Cray Code 的上下文管理核心策略是 <strong>"每次调用前压缩 + 超阈值自动摘要 + 手动可触发压缩"</strong>，辅以工具结果截断、对话结构修复和提示缓存，在保持对话质量的同时控制 token 消耗。</blockquote>
+
+            </div>
+        </div>
+    </div>
+
+    <!-- ============================================================ -->
+    <!-- MESSAGE 3: 用户提出向量 DB 方案 -->
+    <!-- ============================================================ -->
+    <div class="message user">
+        <div class="avatar">你</div>
+        <div class="body">
+            <div class="name">You</div>
+            <div class="content">
+                <p>你帮我分析一下，如果把多轮对话原上下文储到向量数据库里，然后用向量搜索的方式匹配最合适的上下文加载，这种方法是否更好？如果储存到向量数据库里就能精准的匹配最适好的上下文，而且上下文可以无限的放到向量数据库。你现在帮我评估一下这个方案。先评估，不要做任何修改。</p>
+            </div>
+        </div>
+    </div>
+
+    <!-- ============================================================ -->
+    <!-- MESSAGE 4: 助手评估分析 -->
+    <!-- ============================================================ -->
+    <div class="message assistant">
+        <div class="avatar">🤖</div>
+        <div class="body">
+            <div class="name">Claude</div>
+            <div class="content">
+
+                <h2>向量数据库替代方案评估</h2>
+
+                <h3>核心洞察：两种能力，一种方案无法同时满足</h3>
+                <p>要评估这个方案，首先需要理解多轮对话中"上下文"实际上承担了 <strong>两种不同角色</strong>：</p>
+
+                <table>
+                    <tr><th>角色</th><th>当前实现方式</th><th>向量 DB 的匹配度</th></tr>
+                    <tr>
+                        <td><strong>① 对话连贯性</strong><br>当前在做什么、调用了什么工具、得到了什么结果、下一步计划</td>
+                        <td>保留最近完整消息链</td>
+                        <td><span class="tag red">❌ 低</span></td>
+                    </tr>
+                    <tr>
+                        <td><strong>② 事实召回</strong><br>几轮前提到的一个配置、一个 bug 号、一个具体决策</td>
+                        <td>压缩摘要 + 记忆系统</td>
+                        <td><span class="tag green">✅ 高</span></td>
+                    </tr>
+                </table>
+
+                <hr>
+
+                <h3>一、为什么不能完全替换</h3>
+
+                <h4>1. 工具执行依赖链 — 向量 DB 无法建模</h4>
+                <p>当前系统的核心是 <strong>tool_use → tool_result 的配对链</strong>：</p>
+                <div class="diagram">用户: 帮我修这个 bug
+助手: 让我先看看 → tool_use: grep
+工具: 返回结果 → tool_result
+助手: 看到问题了 → tool_use: read
+工具: 返回文件 → tool_result
+助手: 我来修复 → tool_use: edit
+工具: 编辑成功 → tool_result</div>
+                <blockquote><strong>关键事实</strong>：tool_result <strong>必须紧跟在对应的 tool_use 之后</strong>，否则模型无法理解结果对应哪个调用。当前 <code>repairConversationStructure()</code> 会专门检查这种配对关系并修复断链。</blockquote>
+                <p>向量 DB 检索会<strong>打碎这个依赖链</strong>——你检索到一段 tool_result，但不知道它是哪个 tool_use 的结果，也不知道模型基于它做了什么决策。单纯检索"相关片段"无法重建工具调用流。</p>
+
+                <h4>2. 对话是状态机，不是文档库</h4>
+                <p>每轮对话不是独立的"文档"，而是 <strong>状态转移</strong>：</p>
+                <div class="diagram">状态 S1 (用户提需求) → S2 (模型调用工具) → S3 (工具返回结果) → S4 (模型继续推理) ...</div>
+                <p>S4 的正确性依赖 S3 的确切内容。即使向量检索找到"语义相似"的结果，也可能因缺少精确的中间状态而导致模型迷路。当前 <code>historyToConversation()</code> 将整个 <code>Message[]</code> 转换为 API 格式，保证了<strong>完整的状态序列</strong>。</p>
+
+                <h4>3. 首轮/中间轮丢失问题</h4>
+                <blockquote>如果第一轮对话被向量化而不是保留在 prompt 中：用户说 "帮我写一个 Web 爬虫"，模型写完后用户说 "把输出改成 JSON 格式"，向量检索可能找到"写爬虫"的片段，但<strong>丢失了"已经写了爬虫"这一事实</strong>。</blockquote>
+
+                <h4>4. RAG 的 "Lost in the Middle" 问题</h4>
+                <p>研究表明（Liu et al. 2024），即使检索到正确的文档块，放在长 prompt 中间的块<strong>模型会忽略</strong>。当前系统把历史压缩摘要放在开头，而最近的 6 条消息（当前工具链）在最后——利用了<strong>双端效应</strong>（首因 + 近因）。向量检索拼凑的上下文缺乏这种结构化的摆放策略。</p>
+
+                <hr>
+
+                <h3>二、向量 DB 真正适合什么</h3>
+
+                <h4>✅ 超长会话中的事实召回</h4>
+                <p>假设 200 轮对话后，用户说：<em>"还记得第 15 轮我们决定用 PostgreSQL 吗？"</em></p>
+                <ul>
+                    <li>当前系统：压缩摘要可能已丢失这个细节，或者保留但很模糊</li>
+                    <li>向量 DB：精准检索到第 15 轮的精确内容并注入 prompt</li>
+                </ul>
+
+                <h4>✅ 跨会话记忆共享</h4>
+                <p>当前 <code>memory.ts</code> 需要用户<strong>主动要求</strong>记录记忆。向量 DB 可以<strong>自动索引所有历史会话</strong>，跨会话检索相关经验。</p>
+
+                <h4>✅ 代码片段 / 错误信息检索</h4>
+                <div class="diagram"># 用户 50 轮前贴了一个错误栈
+# 当前系统已经压缩没了
+# 向量 DB 可以精准找回</div>
+
+                <hr>
+
+                <h3>三、最佳方案：混合架构</h3>
+                <p>不是"替换"，而是 <strong>在现有系统上叠加向量层</strong>：</p>
+
+                <div class="diagram">┌─────────────────────────────────────────────┐
+│               送入 LLM 的 prompt              │
+├─────────────────────────────────────────────┤
+│ 系统提示词 (git, 项目树, 记忆, 技能等)         │
+├─────────────────────────────────────────────┤
+│ 最近的 ~6 条原始消息 (完整工具链)              │ ← 保留，保证连贯性
+├─────────────────────────────────────────────┤
+│ 压缩摘要 (旧轮次的概要)                       │ ← 保留，但可以更精简
+├─────────────────────────────────────────────┤
+│ ⊕ 向量检索补充块 (精准相关的老上下文)          │ ← 新增层
+│   - 相关的历史决策                            │
+│   - 相关的代码/错误信息                        │
+│   - 相关的用户偏好                            │
+└─────────────────────────────────────────────┘</div>
+
+                <h4>具体建议的分层策略</h4>
+                <div class="diagram">每一轮构建 prompt 时：
+
+1. 固定层: 系统提示词 + 最近 6 条消息
+2. 摘要层: 将 6 条之前的消息用更激进的压缩（当前是 36K token 触发）
+3. 检索层: 在当前用户问题基础上，向量搜索历史消息中的相关信息
+4. 注入: 将检索到的 TOP-K 片段作为「历史参考」块放在压缩摘要之后</div>
+
+                <blockquote><strong>这样做的好处</strong>：<strong>连贯性不丢失</strong>：最近消息链完整保留；<strong>事实召回增强</strong>：向量检索补充压缩丢失的细节；<strong>可以进一步降低压缩阈值</strong>：因为更早的消息已被向量层覆盖，摘要可以更激进（比如从 36K 降为 20K）。</blockquote>
+
+                <hr>
+
+                <h3>四、不推荐纯向量 DB 方案的核心原因</h3>
+
+                <table>
+                    <tr><th>维度</th><th><span class="tag red">纯向量 DB 方案</span></th><th><span class="tag blue">当前方案</span></th><th><span class="tag green">混合方案</span></th></tr>
+                    <tr>
+                        <td>对话连贯性</td>
+                        <td><span class="highlight-no">❌ 工具链断裂</span></td>
+                        <td><span class="highlight-yes">✅ 完整保留</span></td>
+                        <td><span class="highlight-yes">✅ 保留</span></td>
+                    </tr>
+                    <tr>
+                        <td>老上下文细节</td>
+                        <td><span class="highlight-yes">✅ 精准</span></td>
+                        <td><span class="highlight-no">❌ 丢失或模糊</span></td>
+                        <td><span class="highlight-yes">✅ 增强</span></td>
+                    </tr>
+                    <tr>
+                        <td>基础设施复杂度</td>
+                        <td><span class="highlight-no">❌ 需要向量 DB + embedding</span></td>
+                        <td><span class="highlight-yes">✅ 零依赖</span></td>
+                        <td><span class="highlight-mid">🟡 增加但可控</span></td>
+                    </tr>
+                    <tr>
+                        <td>延迟影响</td>
+                        <td><span class="highlight-no">❌ embedding + 检索延迟</span></td>
+                        <td><span class="highlight-yes">✅ 无额外延迟</span></td>
+                        <td><span class="highlight-mid">🟡 可异步处理</span></td>
+                    </tr>
+                    <tr>
+                        <td>Token 消耗</td>
+                        <td><span class="highlight-mid">🟡 依赖检索质量</span></td>
+                        <td><span class="highlight-yes">✅ 可预测</span></td>
+                        <td><span class="highlight-mid">🟡 略增但可控</span></td>
+                    </tr>
+                    <tr>
+                        <td>实现复杂度</td>
+                        <td><span class="highlight-no">❌ 高</span></td>
+                        <td><span class="highlight-yes">✅ 低</span></td>
+                        <td><span class="highlight-mid">🟡 中等</span></td>
+                    </tr>
+                </table>
+
+                <hr>
+
+                <h3>五、如果决定走向量 DB 方案，几个必须解决的挑战</h3>
+                <ol>
+                    <li><strong>Chunking 策略</strong>：按消息切？按轮次切？按工具调用链切？不同 chunk 大小对检索质量影响巨大</li>
+                    <li><strong>检索时机</strong>：每次 LLM 调用前都检索？还是只在特定条件下检索？</li>
+                    <li><strong>注入格式</strong>：如何告诉模型"这段文字是历史上下文，不是当前对话"？</li>
+                    <li><strong>相关性阈值</strong>：低于多少分不注入？避免注入噪音</li>
+                    <li><strong>embedding 模型选择</strong>：本地模型还是 API？推理型 embedding（如 Cohere 的 embed-v3）还是通用 embedding？</li>
+                    <li><strong>与现有压缩机制的交互</strong>：向量检索到后，还需要保留压缩摘要吗？</li>
+                </ol>
+
+                <hr>
+
+                <div class="conclusion-box">
+                    <p><strong>结论</strong></p>
+                    <p><span class="highlight-no">纯向量 DB 替换方案不可行</span>。对话理解需要 <strong>时序连贯性</strong>，向量检索提供的是 <strong>语义相似性</strong>，两者正交。</p>
+                    <p><span class="highlight-yes">推荐混合方案</span>：保留现有的最近消息链 + 压缩摘要机制，叠加一层向量检索来增强老上下文的事实召回精度。这样用最小的改动，获得最大的收益。</p>
+                </div>
+
+            </div>
+        </div>
+    </div>
+
+    <!-- FOOTER -->
+    <div class="footer">
+        <p>从 <a href="https://github.com/anthropics/claude-code" target="_blank">Cray Code</a> 对话记录生成 · 2026-06-24</p>
+    </div>
+
+</div>
+
+<script>
+    // 点击 thinking-toggle 展开/折叠思考内容
+    document.querySelectorAll('.thinking-toggle').forEach(btn => {
+        btn.addEventListener('click', () => {
+            const content = btn.nextElementSibling;
+            if (content && content.classList.contains('thinking-content')) {
+                content.classList.toggle('show');
+                btn.textContent = content.classList.contains('show') ? '💭 收起思考' : '💭 展开思考';
+            }
+        });
+    });
+</script>
+</body>
+</html>

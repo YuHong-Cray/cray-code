@@ -91,8 +91,8 @@ async function pickProvider(ask, currentProvider) {
     // Default
     if (currentProvider)
         return currentProvider;
-    console.log('  Invalid choice, defaulting to Anthropic.\n');
-    return 'anthropic';
+    console.log('  Invalid choice, defaulting to DeepSeek.\n');
+    return 'deepseek';
 }
 async function pickModel(ask, provider, currentModel) {
     const info = KNOWN_PROVIDERS[provider];

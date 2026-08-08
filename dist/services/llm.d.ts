@@ -22,7 +22,7 @@ export interface LLMParams {
     tools: ProviderTool[];
     maxTokens: number;
     abortSignal: AbortSignal;
-    /** Enable thinking/reasoning (Anthropic/DeepSeek extended thinking) */
+    /** Enable thinking/reasoning (DeepSeek extended thinking) */
     thinkingBudget?: number;
 }
 export interface ProviderTool {

@@ -32,6 +32,10 @@ export interface TaskSummaryData {
   duration?: string;
   /** Total turns taken */
   totalTurns?: number;
+  /** Total input tokens across all turns */
+  totalInputTokens?: number;
+  /** Total output tokens across all turns */
+  totalOutputTokens?: number;
   /** Human-readable description of what was accomplished */
   description?: string;
   /** Thinking elapsed time in seconds (from thinking_done) */
@@ -45,7 +49,7 @@ export const TaskSummary: React.FC<{ data: TaskSummaryData; terminalWidth?: numb
   terminalWidth = 80,
   diffsExpanded = false,
 }) => {
-  const { files, duration, totalTurns, description, thinkingElapsed } = data;
+  const { files, duration, totalTurns, totalInputTokens, totalOutputTokens, description, thinkingElapsed } = data;
 
   const totalAdded = files.reduce((sum, f) => sum + (f.diff?.added ?? 0), 0);
   const totalRemoved = files.reduce((sum, f) => sum + (f.diff?.removed ?? 0), 0);
@@ -56,12 +60,13 @@ export const TaskSummary: React.FC<{ data: TaskSummaryData; terminalWidth?: numb
       paddingLeft={1} paddingRight={1} marginTop={1}>
 
       {/* Header */}
-      <Box marginBottom={1}>
-        <Text bold color={CRAY_THEME.primaryLight}>
-          {'🚀 '}{description || 'Task Complete'}
-          {duration ? `  (${duration})` : ''}
-        </Text>
-      </Box>
+      {description ? (
+        <Box marginBottom={1}>
+          <Text bold color={CRAY_THEME.primaryLight}>
+            {description}
+          </Text>
+        </Box>
+      ) : null}
 
       {/* File changes */}
       {files.length > 0 && (
@@ -103,9 +108,9 @@ export const TaskSummary: React.FC<{ data: TaskSummaryData; terminalWidth?: numb
       )}
 
       {/* Summary stats — always show at least duration & turns */}
-      {(totalAdded > 0 || totalRemoved > 0 || totalTurns != null || duration || thinkingElapsed != null) && (
+      {(totalAdded > 0 || totalRemoved > 0 || totalTurns != null || totalInputTokens != null || duration || thinkingElapsed != null) && (
         <>
-          <Box marginY={1}>
+          <Box marginY={1} width={terminalWidth} overflowX="hidden">
             <Text dimColor>{HEAVY_HORIZONTAL.repeat(Math.min(40, Math.max(10, terminalWidth - 6)))}</Text>
           </Box>
           <Box marginBottom={1}>
@@ -138,6 +143,13 @@ export const TaskSummary: React.FC<{ data: TaskSummaryData; terminalWidth?: numb
             <Box marginLeft={1}>
               <Text dimColor>
                 {totalTurns} turn{totalTurns !== 1 ? 's' : ''} taken
+              </Text>
+            </Box>
+          )}
+          {totalInputTokens != null && totalOutputTokens != null && (
+            <Box marginLeft={1}>
+              <Text dimColor>
+                {totalInputTokens + totalOutputTokens} total tokens  ({totalInputTokens} in / {totalOutputTokens} out)
               </Text>
             </Box>
           )}

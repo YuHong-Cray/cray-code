@@ -11,15 +11,14 @@ import { jsxs as _jsxs, jsx as _jsx } from "react/jsx-runtime";
  *
  * Referenced from Claude Code's AssistantThinkingMessage.tsx.
  */
-import React, { useState } from 'react';
+import React from 'react';
 import { Text, Box } from 'ink';
 import { THEREFORE } from '../constants/figures.js';
 // ─── Component ─────────────────────────────────────────────────
 export const ThinkingBlock = React.memo(({ thinking, expanded: forceExpanded = false, hideInTranscript = false, showToggleHint = true, elapsed, }) => {
-    const [expanded, setExpanded] = useState(forceExpanded);
     if (!thinking || hideInTranscript)
         return null;
-    const isExpanded = forceExpanded || expanded;
+    const isExpanded = forceExpanded;
     // Only show elapsed when it's genuinely available (> 0 seconds).
     // 0.0s is misleading — it means the timing metadata was unavailable or
     // the thinking was instantaneous (both cases: don't show anything).

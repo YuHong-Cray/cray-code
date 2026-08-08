@@ -1,24 +1,36 @@
 /**
- * GrepTool — Content search tool using regex for Cray Code.
- * Uses parallel reads with concurrency limit for speed.
+ * GrepTool — Full-text regex content search for Cray Code.
+ *
+ * Uses ripgrep (rg) when available — supports context lines, file type filtering,
+ * multiline mode, case-insensitive search, cursor-based pagination.
+ * Falls back to Node.js readline-based search when ripgrep is not installed.
+ *
+ * Claude Code pattern: tools/GrepTool/GrepTool.ts
  */
 import { z } from 'zod';
-import { glob } from 'glob';
-import { createReadStream } from 'fs';
-import { createInterface } from 'readline';
 import * as path from 'path';
 import { buildTool } from '../Tool.js';
+import { grepSearch } from '../utils/ripgrep.js';
 export const GREP_TOOL_NAME = 'grep';
 const inputSchema = z.object({
-    pattern: z.string().describe('The regex pattern to search for'),
-    path: z.string().optional().describe('File or directory to search in. Defaults to CWD.'),
-    glob: z.string().optional().describe('Glob pattern to filter files (e.g., "*.ts").'),
-    output_mode: z.enum(['content', 'files_with_matches', 'count']).optional().default('files_with_matches'),
-    ignore_case: z.boolean().optional().default(false),
-    max_results: z.number().optional().default(100),
+    pattern: z.string().describe('The regex pattern to search for in file contents'),
+    path: z.string().optional().describe('File or directory to search in (rg PATH). Defaults to CWD.'),
+    glob: z.string().optional().describe('Glob pattern to filter files (e.g. "*.js", "*.{ts,tsx}"). Maps to rg --glob'),
+    type: z.string().optional().describe('File type to search (rg --type). Common: js, py, rust, go, java, ts, tsx'),
+    output_mode: z
+        .enum(['content', 'files_with_matches', 'count'])
+        .optional()
+        .default('files_with_matches')
+        .describe('"content" = matching lines, "files_with_matches" = file paths only, "count" = match counts'),
+    before_context: z.number().optional().describe('Lines to show before each match (rg -B). Content mode only.'),
+    after_context: z.number().optional().describe('Lines to show after each match (rg -A). Content mode only.'),
+    context: z.number().optional().describe('Lines to show before and after each match (rg -C). Content mode only.'),
+    ignore_case: z.boolean().optional().default(false).describe('Case insensitive search (rg -i)'),
+    head_limit: z.number().optional().default(250).describe('Limit output to first N results (0 for unlimited)'),
+    offset: z.number().optional().default(0).describe('Skip first N results'),
+    multiline: z.boolean().optional().default(false).describe('Enable multiline mode where . matches newlines'),
 });
 const IGNORE_DIRS = ['node_modules', '.git', 'dist', '.next', '__pycache__', '.venv', 'vendor'];
-const MAX_CONCURRENT = 32;
 const MAX_FILES = 500;
 export const GrepTool = buildTool({
     name: GREP_TOOL_NAME,
@@ -40,49 +52,65 @@ export const GrepTool = buildTool({
     async call(input, context) {
         const searchDir = input.path ? path.resolve(input.path) : context.cwd;
         try {
-            const regex = new RegExp(input.pattern, input.ignore_case ? 'gi' : 'g');
-            const fileGlob = input.glob ?? '**/*';
-            const files = await glob(fileGlob, {
+            const result = await grepSearch({
+                pattern: input.pattern,
                 cwd: searchDir,
-                absolute: true,
-                nodir: true,
-                ignore: IGNORE_DIRS.map((d) => `**/${d}/**`),
+                glob: input.glob,
+                type: input.type,
+                outputMode: input.output_mode,
+                context: input.context,
+                beforeContext: input.before_context,
+                afterContext: input.after_context,
+                caseInsensitive: input.ignore_case,
+                multiline: input.multiline,
+                headLimit: input.head_limit,
+                offset: input.offset,
+                maxColumns: 500,
             });
-            const targetFiles = files.slice(0, MAX_FILES);
-            // Parallel read with concurrency limit
-            const results = await grepParallel(targetFiles, regex, searchDir, input);
             if (input.output_mode === 'count') {
-                const totalMatches = results.reduce((sum, r) => sum + r.matchCount, 0);
-                const filesWithMatches = results.filter((r) => r.matchCount > 0).length;
-                const output = `Found ${totalMatches} matches in ${filesWithMatches} files`;
+                const output = `Found ${result.numMatches} matches in ${result.files.length} files`;
                 return { data: output, content: output, title: `Grep: /${input.pattern}/` };
             }
-            if (results.length === 0) {
-                return { data: '', content: `No matches for /${input.pattern}/`, title: `Grep: /${input.pattern}/ (0 matches)` };
+            if (result.numMatches === 0) {
+                return {
+                    data: '',
+                    content: `No matches for /${input.pattern}/`,
+                    title: `Grep: /${input.pattern}/ (0 matches)`,
+                };
             }
-            const grouped = new Map();
-            for (const r of results) {
-                for (const m of r.matches) {
-                    const list = grouped.get(r.file) || [];
-                    list.push(m);
-                    grouped.set(r.file, list);
-                }
+            if (input.output_mode === 'files_with_matches') {
+                const fileList = result.files.slice(0, 100);
+                let output = fileList.length > 0
+                    ? `Found in ${fileList.length} file${fileList.length > 1 ? 's' : ''}:\n${fileList.map((f) => `  ${f}`).join('\n')}`
+                    : 'No matches';
+                if (result.files.length > 100)
+                    output += `\n...and ${result.files.length - 100} more files`;
+                return { data: output, content: output, title: `Grep: /${input.pattern}/ (${result.files.length} files)` };
             }
+            // Content mode
+            const maxResults = input.head_limit ?? 250;
+            const matches = result.matches.slice(0, maxResults);
             let output = '';
-            let total = 0;
-            for (const [file, matches] of grouped) {
-                output += `\n${file}:\n`;
-                for (const m of matches) {
-                    output += `  ${String(m.line).padStart(4)}: ${m.content.slice(0, 200)}\n`;
-                    total++;
+            let currentFile = '';
+            for (const m of matches) {
+                if (m.file !== currentFile) {
+                    currentFile = m.file;
+                    output += `\n${m.file}:\n`;
                 }
+                output += `  ${String(m.line).padStart(4)}: ${m.content.slice(0, 200)}\n`;
             }
-            const truncated = total >= input.max_results;
-            output += `\n${total} results shown${truncated ? ' (max_results reached)' : ''}`;
+            const total = matches.length;
+            const truncated = total >= maxResults;
+            if (truncated || result.appliedLimit) {
+                output += `\n${total} results shown (max_results reached)`;
+            }
+            else {
+                output += `\n${total} results`;
+            }
             return {
                 data: output,
                 content: output,
-                truncated,
+                truncated: !!truncated,
                 title: `Grep: /${input.pattern}/ (${total} results)`,
             };
         }
@@ -101,60 +129,9 @@ export const GrepTool = buildTool({
     async prompt() {
         return [
             '- GrepTool: Content search built on ripgrep. Use full regex syntax.',
-            '  Prefer GrepTool over bash grep/rg. Supports file type filtering, multiline mode,',
-            '  and context lines (-A/-B/-C). Use for finding code patterns across files.',
+            '  Supports file type filtering (--type), context lines (-A/-B/-C), multiline mode.',
+            '  Prefer GrepTool over bash grep/rg for structured output and token efficiency.',
         ].join('\n');
     },
 });
-async function grepParallel(files, regex, baseDir, input) {
-    const results = [];
-    let matchTotal = 0;
-    // Process in batches for controlled concurrency
-    for (let i = 0; i < files.length; i += MAX_CONCURRENT) {
-        if (matchTotal >= input.max_results)
-            break;
-        const batch = files.slice(i, i + MAX_CONCURRENT);
-        const batchResults = await Promise.all(batch.map((file) => grepOneFile(file, regex, baseDir, input)));
-        for (const r of batchResults) {
-            if (!r)
-                continue;
-            results.push(r);
-            matchTotal += r.matchCount;
-            if (matchTotal >= input.max_results)
-                break;
-        }
-    }
-    return results;
-}
-async function grepOneFile(file, regex, baseDir, input) {
-    try {
-        const relPath = path.relative(baseDir, file);
-        const matches = [];
-        const maxMatchLen = input.output_mode === 'content' ? input.max_results : 1;
-        // Use streaming line-by-line read for all modes.
-        // For files_with_matches: stops at first match → minimal I/O for large files.
-        // For content/count: reads all lines but avoids loading giant files fully into memory.
-        const rl = createInterface({
-            input: createReadStream(file, { encoding: 'utf-8', highWaterMark: 65536 }),
-            crlfDelay: Infinity,
-        });
-        let lineNo = 0;
-        for await (const line of rl) {
-            lineNo++;
-            if (matches.length >= maxMatchLen)
-                break;
-            const m = line.match(regex);
-            if (m) {
-                matches.push({ line: lineNo, content: line.trim() });
-                if (input.output_mode === 'files_with_matches')
-                    break;
-            }
-        }
-        rl.close();
-        return { file: relPath, matchCount: matches.length, matches };
-    }
-    catch {
-        return null;
-    }
-}
 //# sourceMappingURL=GrepTool.js.map

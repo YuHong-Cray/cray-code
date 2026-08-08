@@ -16,7 +16,7 @@
  */
 import { EventEmitter } from 'events';
 import type { ToolUseContext } from './Tool.js';
-import type { Message } from './types/message.js';
+import type { Message, ContentBlock } from './types/message.js';
 import type { PermissionMode } from './types/permission.js';
 import type { MCPServerConfig } from './services/mcp/types.js';
 import { type CommandResult } from './commands/registry.js';
@@ -24,7 +24,7 @@ import { type CompactResult } from './services/compact.js';
 export interface CrayCodeOptions {
     /** Working directory */
     cwd?: string;
-    /** LLM provider (anthropic|openai|ollama|openrouter|deepseek|custom) */
+    /** LLM provider (openai|ollama|openrouter|deepseek|custom) */
     provider?: string;
     /** Model to use */
     model?: string;
@@ -70,6 +70,8 @@ export declare class CrayCode extends EventEmitter {
         systemPrompt?: string;
         isSubAgent?: boolean;
         allowedTools?: string[];
+        /** Pre-built content blocks (for file/image attachments) */
+        userContent?: string | ContentBlock[];
     }): Promise<{
         messages: Message[];
         finalResponse: string;

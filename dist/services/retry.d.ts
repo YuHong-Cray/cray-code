@@ -55,10 +55,8 @@ export interface TokenOverflowData {
 }
 /**
  * Parse context overflow / token limit errors from various providers.
- * Claude Code pattern: parseMaxTokensContextOverflowError() in withRetry.ts
  *
  * Supports:
- * - Anthropic:   "input length and max_tokens exceed context limit: 188059 + 20000 > 200000"
  * - DeepSeek:    "maximum context length is 65536 tokens. However, your messages resulted in 80000 tokens"
  * - OpenAI:      "This model's maximum context length is 128000 tokens. However, you requested 150000 tokens"
  * - Generic:     "reduce the length of the messages", "context length exceeded"
@@ -70,10 +68,10 @@ export declare function parseTokenOverflowError(error: unknown): TokenOverflowDa
  */
 export declare function calculateAdjustedMaxTokens(overflow: TokenOverflowData, minOutputTokens?: number): number | null;
 /**
- * Calculate retry delay with exponential backoff and jitter.
+ * Calculate retry delay with exponential backoff.
  * Claude Code pattern: getRetryDelay() in withRetry.ts
  *
- * Formula: min(baseDelay * 2^(attempt-1), maxDelay) + random(0, 0.25 * delay)
+ * Formula: min(baseDelay * 2^(attempt-1), maxDelay)
  * Respects Retry-After header if present.
  */
 export declare function getRetryDelay(attempt: number, retryAfterSeconds?: number | null, baseDelayMs?: number, maxDelayMs?: number): number;

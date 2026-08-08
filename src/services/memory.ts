@@ -138,7 +138,7 @@ export function saveMemory(
     : join(homedir(), '.cray', 'memory');
 
   const typeDir = join(baseDir, type);
-  mkdirSync(typeDir, { recursive: true });
+  mkdirSync(typeDir, { recursive: true, mode: 0o700 });
 
   const safeName = name.replace(/[^a-zA-Z0-9一-鿿_-]/g, '-');
   const filePath = join(typeDir, `${safeName}.md`);

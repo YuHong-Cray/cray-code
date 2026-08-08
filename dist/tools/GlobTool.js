@@ -1,14 +1,20 @@
 /**
  * GlobTool — Fast file pattern matching for Cray Code.
+ *
+ * Uses ripgrep (`rg --files --glob`) when available for speed.
+ * Falls back to the `glob` npm package when ripgrep is not installed.
+ *
+ * Claude Code pattern: tools/GlobTool/GlobTool.ts
  */
 import { z } from 'zod';
-import { glob } from 'glob';
 import * as path from 'path';
 import { buildTool } from '../Tool.js';
+import { globFiles } from '../utils/ripgrep.js';
 export const GLOB_TOOL_NAME = 'glob';
 const inputSchema = z.object({
     pattern: z.string().describe('The glob pattern to match files against (e.g., "**/*.ts", "src/**/*.tsx")'),
     path: z.string().optional().describe('Directory to search in. Defaults to CWD.'),
+    maxResults: z.number().optional().default(100).describe('Maximum number of results to return'),
 });
 export const GlobTool = buildTool({
     name: GLOB_TOOL_NAME,
@@ -30,22 +36,18 @@ export const GlobTool = buildTool({
     async call(input, context) {
         const searchDir = input.path ? path.resolve(input.path) : context.cwd;
         try {
-            const files = await glob(input.pattern, {
+            const { files, truncated } = await globFiles({
+                pattern: input.pattern,
                 cwd: searchDir,
-                absolute: true,
-                nodir: true,
-                ignore: ['**/node_modules/**', '**/.git/**', '**/dist/**', '**/.next/**'],
-                posix: true,
+                maxResults: input.maxResults ?? 100,
             });
-            // Sort by modification time (most recent first) for relevance
-            files.sort();
             const result = files.length > 0
-                ? `Found ${files.length} files:\n${files.map((f) => `  ${path.relative(searchDir, f)}`).join('\n')}`
+                ? `Found ${files.length} files:\n${files.map((f) => `  ${path.relative(searchDir, f).replace(/\\/g, '/')}`).join('\n')}`
                 : `No files matching "${input.pattern}" in ${searchDir}`;
             return {
                 data: files,
                 content: result,
-                truncated: files.length > 500,
+                truncated,
                 title: `Glob: ${input.pattern} (${files.length} files)`,
             };
         }
@@ -67,7 +69,8 @@ export const GlobTool = buildTool({
     async prompt() {
         return [
             '- GlobTool: Fast file pattern matching (glob). Use to find files by name/path.',
-            '  Supports ** for recursive matching. Prefer GlobTool over `ls` or `find`.',
+            '  Supports ** for recursive matching. Uses ripgrep when available for speed.',
+            '  Prefer GlobTool over `ls` or `find` for file discovery.',
         ].join('\n');
     },
 });

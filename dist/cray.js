@@ -38,8 +38,8 @@ export class CrayCode extends EventEmitter {
         super();
         this.options = {
             cwd: options.cwd ?? process.cwd(),
-            provider: options.provider ?? 'anthropic',
-            model: options.model ?? process.env.CRAY_MODEL ?? 'claude-sonnet-4-6',
+            provider: options.provider ?? 'deepseek',
+            model: options.model ?? process.env.CRAY_MODEL ?? 'deepseek-v4-flash',
             apiKey: options.apiKey ?? process.env.CRAY_API_KEY ?? '',
             baseUrl: options.baseUrl ?? '',
             permissionMode: options.permissionMode ?? 'default',
@@ -192,6 +192,7 @@ export class CrayCode extends EventEmitter {
             isSubAgent: options?.isSubAgent ?? false,
             maxTurns: this.options.maxTurns,
             accumulated: true,
+            userContent: options?.userContent,
         })) {
             if (event.type === 'done') {
                 messages.push(...event.messages);

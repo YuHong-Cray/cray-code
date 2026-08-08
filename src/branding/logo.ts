@@ -27,4 +27,4 @@ export const WELCOME_MESSAGE = `${CRAY_LOGO}
     - MCP / Skills / Sub-agent / Plugin systems
     - React/Ink terminal UI with real-time thinking display
 
-  Providers: Anthropic  |  OpenAI  |  Ollama  |  OpenRouter  |  DeepSeek  |  Custom`;
+  Providers: OpenAI  |  DeepSeek  |  OpenRouter  |  Ollama  |  Custom`;

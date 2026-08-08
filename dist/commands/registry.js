@@ -524,7 +524,7 @@ registerCommand({
     async execute(_args, ctx) {
         const crayDir = join(ctx.cwd, '.cray');
         if (!existsSync(crayDir))
-            mkdirSync(crayDir, { recursive: true });
+            mkdirSync(crayDir, { recursive: true, mode: 0o700 });
         const crayMd = join(ctx.cwd, 'CRAY.md');
         if (!existsSync(crayMd)) {
             writeFileSync(crayMd, [

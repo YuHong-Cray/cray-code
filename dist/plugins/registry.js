@@ -421,8 +421,8 @@ function installPluginFromUrl(gitUrl, destDir) {
 function resolveMarketplacePlugin(marketplace, pluginName) {
     const key = `${marketplace}/${pluginName}`;
     const registry = {
-        'claude-plugins-official/chrome-devtools-mcp': 'https://github.com/anthropics/claude-code/tree/main/plugins',
-        'claude-plugins-official/code-review': 'https://github.com/anthropics/claude-code/tree/main/plugins',
+        'claude-plugins-official/chrome-devtools-mcp': 'https://github.com/cray-code/plugins',
+        'claude-plugins-official/code-review': 'https://github.com/cray-code/plugins',
         'claude-plugins-official/mcp-server-context7': 'https://github.com/upstash/context7',
         'context7/mcp-server-context7': 'https://github.com/upstash/context7',
         'context7/context7': 'https://github.com/upstash/context7',

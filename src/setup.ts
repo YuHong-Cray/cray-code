@@ -127,8 +127,8 @@ async function pickProvider(
 
   // Default
   if (currentProvider) return currentProvider;
-  console.log('  Invalid choice, defaulting to Anthropic.\n');
-  return 'anthropic';
+  console.log('  Invalid choice, defaulting to DeepSeek.\n');
+  return 'deepseek';
 }
 
 async function pickModel(

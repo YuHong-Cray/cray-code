@@ -80,7 +80,7 @@ export const DiffBlock: React.FC<Props> = React.memo(({
       </Box>
 
       {/* Separator with operation name — Claude Code style: "───── Operation" */}
-      <Box>
+      <Box width={terminalWidth} overflowX="hidden">
         <Text dimColor>
           {MESSAGE_RESPONSE_PREFIX}{'─'.repeat(Math.max(2, sepWidth - opLabel.length - 4))} {opLabel}
         </Text>
@@ -91,8 +91,8 @@ export const DiffBlock: React.FC<Props> = React.memo(({
         <Text bold color={CRAY_THEME.text}>{filePath}</Text>
       </Box>
 
-      {/* Dotted separator — ╌╌╌... */}
-      <Box marginLeft={2}>
+      {/* Dotted separator — ╌╌╌... ╌ is fullwidth in CJK terminals */}
+      <Box marginLeft={2} overflowX="hidden">
         <Text dimColor>{'╌'.repeat(sepWidth)}</Text>
       </Box>
 
