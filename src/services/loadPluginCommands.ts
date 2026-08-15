@@ -14,8 +14,8 @@
  *     hooks.js               — { onSessionStart, onSessionEnd, ... }
  */
 
-import { existsSync, readdirSync, readFileSync, statSync } from 'fs';
-import { join, basename, dirname, extname } from 'path';
+import { existsSync, readdirSync, readFileSync, statSync, lstatSync } from 'fs';
+import { join, basename, dirname, extname, resolve, relative, isAbsolute } from 'path';
 import type { SkillInfo } from '../Tool.js';
 
 // ─── Plugin Manifest ──────────────────────────────────────────────────
@@ -33,6 +33,8 @@ export interface PluginManifest {
   additionalCommandDirs?: string[];
   /** Additional skill directories beyond skills/ */
   additionalSkillDirs?: string[];
+  /** Explicit opt-in required before a plugin's hooks.js is executed. */
+  hooks?: boolean;
 }
 
 // ─── Plugin Definition ────────────────────────────────────────────────
@@ -82,7 +84,10 @@ function walkMarkdownDir(dirPath: string, baseDir: string): MarkdownFile[] {
     for (const entry of readdirSync(dirPath)) {
       const full = join(dirPath, entry);
       try {
-        const st = statSync(full);
+        // lstat (not stat) so a symlink is never followed into an infinite
+        // recursion or outside the plugin directory.
+        const st = lstatSync(full);
+        if (st.isSymbolicLink()) continue;
         if (st.isDirectory()) {
           // Recurse into subdirectories
           files.push(...walkMarkdownDir(full, baseDir));
@@ -224,11 +229,12 @@ export function discoverPlugin(dirPath: string): PluginDefinition | null {
   const skillsDir = join(dirPath, 'skills');
   const skills = loadPluginEntries(skillsDir, manifest.name, 'skill');
 
-  // Also load skills from additional directories
+  // Also load skills from additional directories (containment-checked so a
+  // hostile manifest cannot escape the plugin directory).
   if (manifest.additionalSkillDirs) {
     for (const sd of manifest.additionalSkillDirs) {
-      const full = join(dirPath, sd);
-      skills.push(...loadPluginEntries(full, manifest.name, 'skill'));
+      const full = containedDir(dirPath, sd);
+      if (full !== null) skills.push(...loadPluginEntries(full, manifest.name, 'skill'));
     }
   }
 
@@ -238,8 +244,8 @@ export function discoverPlugin(dirPath: string): PluginDefinition | null {
 
   if (manifest.additionalCommandDirs) {
     for (const cd of manifest.additionalCommandDirs) {
-      const full = join(dirPath, cd);
-      commands.push(...loadPluginEntries(full, manifest.name, 'command'));
+      const full = containedDir(dirPath, cd);
+      if (full !== null) commands.push(...loadPluginEntries(full, manifest.name, 'command'));
     }
   }
 
@@ -261,6 +267,18 @@ export function discoverPlugin(dirPath: string): PluginDefinition | null {
     enabled: true,
     isEnabled() { return this.enabled; },
   };
+}
+
+/**
+ * Resolve a manifest-declared subdirectory against a plugin dir, returning the
+ * resolved path only when it stays inside the plugin dir (no `..` or absolute
+ * escape). Returns null for out-of-bounds paths.
+ */
+function containedDir(base: string, sub: string): string | null {
+  const full = resolve(base, sub);
+  const rel = relative(base, full);
+  if (rel === '' || (!rel.startsWith('..') && !isAbsolute(rel))) return full;
+  return null;
 }
 
 /**

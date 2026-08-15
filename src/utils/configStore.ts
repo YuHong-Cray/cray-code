@@ -5,9 +5,10 @@
  * Stores provider, model, API key, and preferences across sessions.
  */
 
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'fs';
+import { existsSync, readFileSync, statSync, chmodSync } from 'fs';
 import { join } from 'path';
 import { homedir } from 'os';
+import { writeFileAtomicSync } from './atomicWrite.js';
 
 // ─── Types ──────────────────────────────────────────────────────────────
 
@@ -18,8 +19,15 @@ export interface CrayConfig {
   /** Model name (e.g., 'claude-sonnet-4-6', 'gpt-4o', 'llama3.1') */
   model: string;
 
-  /** API key for the provider */
+  /** API key for the provider (legacy: stored plaintext). Prefer apiKeyEnv. */
   apiKey: string;
+
+  /**
+   * Optional environment variable name holding the API key. When set, the key
+   * is resolved from the process environment at call time and never persisted
+   * into settings.json.
+   */
+  apiKeyEnv?: string;
 
   /** Custom API base URL (for Ollama, vLLM, etc.) */
   baseUrl?: string;
@@ -41,6 +49,7 @@ export const DEFAULT_CONFIG: CrayConfig = {
   provider: '',
   model: '',
   apiKey: '',
+  apiKeyEnv: undefined,
   baseUrl: '',
   permissionMode: 'default',
   maxTurns: 200,
@@ -103,13 +112,6 @@ function getConfigPath(cwd?: string): string {
   return join(crayDir, 'settings.json');
 }
 
-function ensureConfigDir(): void {
-  const crayDir = join(homedir(), '.cray');
-  if (!existsSync(crayDir)) {
-    mkdirSync(crayDir, { recursive: true, mode: 0o700 });
-  }
-}
-
 // ─── Read/Write ───────────────────────────────────────────────────────
 
 /** Load config from disk, merging with defaults */
@@ -118,6 +120,17 @@ export function loadConfig(cwd?: string): CrayConfig {
 
   if (!existsSync(configPath)) {
     return { ...DEFAULT_CONFIG };
+  }
+
+  // Repair overly-permissive permissions: settings.json may hold an API key,
+  // so enforce owner-only access (no-op on Windows).
+  if (process.platform !== 'win32') {
+    try {
+      const st = statSync(configPath);
+      if ((st.mode & 0o077) !== 0) {
+        chmodSync(configPath, 0o600);
+      }
+    } catch { /* best-effort */ }
   }
 
   try {
@@ -129,17 +142,30 @@ export function loadConfig(cwd?: string): CrayConfig {
   }
 }
 
-/** Save config to disk */
+/** Save config to disk (atomic write, owner-only permissions). */
 export function saveConfig(config: CrayConfig): void {
-  ensureConfigDir();
   const configPath = getConfigPath();
-  writeFileSync(configPath, JSON.stringify(config, null, 2), { encoding: 'utf-8', mode: 0o600 });
+  writeFileAtomicSync(configPath, JSON.stringify(config, null, 2), 0o600);
+}
+
+/**
+ * Resolve the effective API key for a config, in priority order:
+ * 1. the configured env-var reference (`apiKeyEnv`),
+ * 2. the legacy plaintext `apiKey`,
+ * 3. the standard `CRAY_API_KEY` / `DEEPSEEK_API_KEY` environment variables.
+ */
+export function resolveApiKey(config: CrayConfig): string {
+  if (config.apiKeyEnv && process.env[config.apiKeyEnv]) {
+    return process.env[config.apiKeyEnv]!;
+  }
+  if (config.apiKey) return config.apiKey;
+  return process.env.CRAY_API_KEY ?? process.env.DEEPSEEK_API_KEY ?? '';
 }
 
 /** Check if setup has been completed */
 export function isSetupComplete(cwd?: string): boolean {
   const config = loadConfig(cwd);
-  return config.setupComplete && config.provider !== '' && config.apiKey !== '';
+  return config.setupComplete && config.provider !== '' && resolveApiKey(config) !== '';
 }
 
 /** Mask API key for display */

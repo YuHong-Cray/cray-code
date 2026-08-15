@@ -9,20 +9,24 @@
  *  - Key: normalized absolute file path
  *  - Value: raw text content + file mtime (for staleness detection)
  *  - TTL: 30 seconds (entry is evicted on read after expiry)
- *  - Max entries: 20 (LRU-ish: oldest evicted when full)
+ *  - Bounds: max entry count AND max total bytes (LRU-ish eviction)
  *  - Manual invalidation on Write/Edit tool calls
  */
 
 const DEFAULT_TTL_MS = 30_000;
 const MAX_ENTRIES = 20;
+const MAX_TOTAL_BYTES = 8 * 1024 * 1024; // 8MB total
+const MAX_SINGLE_ENTRY_BYTES = 2 * 1024 * 1024; // 2MB per file
 
 interface CacheEntry {
   content: string;
   mtimeMs: number;
   cachedAt: number;
+  bytes: number;
 }
 
 const cache = new Map<string, CacheEntry>();
+let totalBytes = 0;
 
 /**
  * Get a cached file entry. Returns null if:
@@ -39,13 +43,13 @@ export function getFileCache(
 
   // TTL expiry
   if (Date.now() - entry.cachedAt > DEFAULT_TTL_MS) {
-    cache.delete(filePath);
+    removeEntry(filePath, entry);
     return null;
   }
 
   // mtime mismatch — file was modified outside of our tools
   if (mtimeMs !== undefined && entry.mtimeMs !== mtimeMs) {
-    cache.delete(filePath);
+    removeEntry(filePath, entry);
     return null;
   }
 
@@ -54,15 +58,28 @@ export function getFileCache(
 
 /**
  * Store a file's text content in the cache.
- * Automatically evicts the oldest entry if at capacity.
+ * Skips oversized files and evicts the oldest entries until both the entry
+ * count and total byte caps are satisfied.
  */
 export function setFileCache(
   filePath: string,
   content: string,
   mtimeMs: number,
 ): void {
-  // Evict oldest entry if at capacity
-  if (cache.size >= MAX_ENTRIES && !cache.has(filePath)) {
+  const bytes = Buffer.byteLength(content, 'utf-8');
+  if (bytes > MAX_SINGLE_ENTRY_BYTES) return; // never cache oversized files
+
+  // Re-caching an existing path: remove its old accounting first.
+  const existing = cache.get(filePath);
+  if (existing) {
+    removeEntry(filePath, existing);
+  }
+
+  // Evict oldest entries until within the entry and byte caps.
+  while (
+    cache.size >= MAX_ENTRIES ||
+    (cache.size > 0 && totalBytes + bytes > MAX_TOTAL_BYTES)
+  ) {
     let oldestKey: string | null = null;
     let oldestTime = Infinity;
     for (const [key, entry] of cache) {
@@ -71,10 +88,13 @@ export function setFileCache(
         oldestKey = key;
       }
     }
-    if (oldestKey) cache.delete(oldestKey);
+    if (oldestKey === null) break;
+    const oldest = cache.get(oldestKey)!;
+    removeEntry(oldestKey, oldest);
   }
 
-  cache.set(filePath, { content, mtimeMs, cachedAt: Date.now() });
+  cache.set(filePath, { content, mtimeMs, cachedAt: Date.now(), bytes });
+  totalBytes += bytes;
 }
 
 /**
@@ -82,7 +102,9 @@ export function setFileCache(
  * Called by WriteTool and EditTool after successfully modifying a file.
  */
 export function invalidateFileCache(filePath: string): void {
-  cache.delete(filePath);
+  const entry = cache.get(filePath);
+  if (entry) removeEntry(filePath, entry);
+  else cache.delete(filePath);
 }
 
 /**
@@ -90,6 +112,7 @@ export function invalidateFileCache(filePath: string): void {
  */
 export function clearFileCache(): void {
   cache.clear();
+  totalBytes = 0;
 }
 
 /**
@@ -97,4 +120,10 @@ export function clearFileCache(): void {
  */
 export function getFileCacheSize(): number {
   return cache.size;
+}
+
+function removeEntry(filePath: string, entry: CacheEntry): void {
+  cache.delete(filePath);
+  totalBytes -= entry.bytes;
+  if (totalBytes < 0) totalBytes = 0;
 }

@@ -12,6 +12,12 @@ import type { PermissionResult } from '../types/permission.js';
 
 export const WEB_FETCH_TOOL_NAME = 'web_fetch';
 
+/** Hard cap on response body bytes; larger responses are truncated during download. */
+const MAX_RESPONSE_BYTES = 1_000_000; // 1MB
+const MAX_REDIRECTS = 5;
+
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+
 const PRIVATE_RANGES = [
   { mask: 8, net: 10 << 24 | 0 << 16 | 0 << 8 | 0 },       // 10.0.0.0/8
   { mask: 12, net: 172 << 24 | 16 << 16 | 0 << 8 | 0 },     // 172.16.0.0/12
@@ -133,22 +139,35 @@ export const WebFetchTool = buildTool({
   },
 
   async call(input: Input): Promise<ToolResult<string>> {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 30_000);
+
     try {
-      // SSRF guard: resolve hostname and block private/internal IPs
-      const safeUrl = await resolveAndCheck(input.url);
+      // SSRF guard: resolve hostname and block private/internal IPs.
+      // Redirects are followed manually so every hop is re-validated.
+      let safeUrl = await resolveAndCheck(input.url);
 
-      const controller = new AbortController();
-      const timeout = setTimeout(() => controller.abort(), 30_000);
+      let response: Response;
+      for (let hop = 0; ; hop++) {
+        response = await fetch(safeUrl, {
+          signal: controller.signal,
+          redirect: 'manual',
+          headers: {
+            'User-Agent': 'CrayCode/1.0 (AI Agent)',
+            'Accept': 'text/html, text/plain, application/json',
+          },
+        });
 
-      const response = await fetch(safeUrl, {
-        signal: controller.signal,
-        headers: {
-          'User-Agent': 'CrayCode/1.0 (AI Agent)',
-          'Accept': 'text/html, text/plain, application/json',
-        },
-      });
-
-      clearTimeout(timeout);
+        if (REDIRECT_STATUSES.has(response.status)) {
+          const location = response.headers.get('location');
+          if (!location) break;
+          if (hop >= MAX_REDIRECTS) throw new Error('Too many redirects');
+          // Re-validate the redirect target before following it.
+          safeUrl = await resolveAndCheck(new URL(location, safeUrl).href);
+          continue;
+        }
+        break;
+      }
 
       if (!response.ok) {
         return {
@@ -160,25 +179,20 @@ export const WebFetchTool = buildTool({
       }
 
       const contentType = response.headers.get('content-type') || '';
-      let content: string;
+      const { text, truncated: capped } = await readResponseBody(response, MAX_RESPONSE_BYTES);
 
-      if (contentType.includes('text/html')) {
-        const html = await response.text();
-        content = stripHtml(html);
-      } else {
-        content = await response.text();
-      }
+      let content = contentType.includes('text/html') ? stripHtml(text) : text;
 
-      // Truncate large responses
-      const truncated = content.length > 50_000;
-      if (truncated) {
+      // Truncate large responses for the model (display cap, after download cap)
+      const displayTruncated = content.length > 50_000;
+      if (displayTruncated) {
         content = content.slice(0, 50_000) + '\n... [truncated at 50KB]';
       }
 
       return {
         data: content,
         content,
-        truncated,
+        truncated: capped || displayTruncated,
         title: `WebFetch: ${new URL(input.url).hostname}`,
       };
     } catch (err: any) {
@@ -188,9 +202,56 @@ export const WebFetchTool = buildTool({
         isError: true,
         title: 'WebFetch Error',
       };
+    } finally {
+      clearTimeout(timeout);
     }
   },
 });
+
+/**
+ * Stream a response body into a string, stopping at `maxBytes` so a
+ * hostile server cannot exhaust memory with an unbounded payload.
+ */
+async function readResponseBody(
+  response: Response,
+  maxBytes: number,
+): Promise<{ text: string; truncated: boolean }> {
+  const reader = response.body?.getReader();
+  if (!reader) return { text: '', truncated: false };
+
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  let truncated = false;
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.length === 0) continue;
+      if (total + value.length > maxBytes) {
+        const allowed = maxBytes - total;
+        if (allowed > 0) {
+          chunks.push(value.subarray(0, allowed));
+          total += allowed;
+        }
+        truncated = true;
+        break;
+      }
+      chunks.push(value);
+      total += value.length;
+    }
+  } finally {
+    try { await reader.cancel(); } catch { /* reader already released */ }
+  }
+
+  const buffer = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    buffer.set(chunk, offset);
+    offset += chunk.length;
+  }
+  return { text: new TextDecoder().decode(buffer), truncated };
+}
 
 function stripHtml(html: string): string {
   // Basic HTML to text conversion

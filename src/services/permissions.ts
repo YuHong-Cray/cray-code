@@ -329,3 +329,14 @@ export function setPermissionMode(
   }
   return { ...context, mode };
 }
+
+/**
+ * Remove skill-scoped tool restrictions left over from a previous turn.
+ * Skill rules are marked `source: 'skill'` and are meant to apply only while
+ * the model follows that skill, so each new turn clears them before building
+ * the tool pool. User/session/project rules are preserved.
+ */
+export function clearSkillScopedRules(context: ToolPermissionContext): void {
+  context.alwaysAllowRules = context.alwaysAllowRules.filter((r) => r.source !== 'skill');
+  context.alwaysDenyRules = context.alwaysDenyRules.filter((r) => r.source !== 'skill');
+}

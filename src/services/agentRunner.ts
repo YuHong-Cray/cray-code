@@ -21,6 +21,8 @@ export interface RunSubAgentInput {
   context: ToolUseContext;
   background: boolean;
   cwd?: string;
+  /** Optional tool-name allowlist; overrides the agent type's default pool. */
+  allowedTools?: string[];
 }
 
 export interface SubAgentContext {
@@ -76,6 +78,9 @@ export async function runSubAgent(input: RunSubAgentInput): Promise<Message[]> {
   activeAgents.set(agentId, agentContext);
 
   try {
+    // Skill forks may override the agent type's default tool pool.
+    const allowedTools = input.allowedTools ?? agentDef.allowedTools;
+
     // Build sub-agent context with restricted tool pool
     const subAgentContext: ToolUseContext = {
       ...input.context,
@@ -98,8 +103,8 @@ export async function runSubAgent(input: RunSubAgentInput): Promise<Message[]> {
     const systemInstruction = [
       `You are a sub-agent (${agentDef.name}) spawned by the main Cray Code agent.`,
       `Your task: ${input.description}`,
-      agentDef.allowedTools.length > 0
-        ? `You only have access to: ${agentDef.allowedTools.join(', ')}`
+      allowedTools.length > 0
+        ? `You only have access to: ${allowedTools.join(', ')}`
         : '',
       'Complete your task and return the results. Be concise.',
     ].filter(Boolean).join('\n');
@@ -111,7 +116,7 @@ export async function runSubAgent(input: RunSubAgentInput): Promise<Message[]> {
       context: subAgentContext,
       systemPrompt: systemInstruction,
       model: input.model ?? input.context.modelConfig.model,
-      allowedTools: agentDef.allowedTools,
+      allowedTools,
       isSubAgent: true,
     })) {
       if (event.type === 'done') {

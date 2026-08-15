@@ -88,13 +88,17 @@ export function buildToolPool(
   const builtinTools = getAllBuiltinTools();
   const mcpTools = getAllMCPWrappedTools();
 
-  // Cache key from tool names + permission mode + agent type
+  // Cache key from tool names + permission mode + agent type + allow/deny
+  // rules. Including the rules means a skill's contextModifier (which mutates
+  // alwaysAllow/alwaysDeny) forces a rebuild so denied tools leave the schema.
   const key = JSON.stringify({
     builtins: builtinTools.map((t) => t.name).sort(),
     mcp: mcpTools.map((t) => t.name).sort(),
     mode: permissionContext.mode,
     agent: agentDef?.name ?? '',
     allowed: agentDef?.allowedTools?.join(','),
+    allowRules: permissionContext.alwaysAllowRules.map((r) => `${r.toolName}:${r.behavior}`).sort(),
+    denyRules: permissionContext.alwaysDenyRules.map((r) => `${r.toolName}:${r.behavior}`).sort(),
   });
 
   if (key === poolCacheKey && poolCacheResult.length > 0) return poolCacheResult;

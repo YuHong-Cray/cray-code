@@ -56,7 +56,8 @@ export interface PermissionResult {
 export type PermissionRuleSource =
   | 'userSettings'
   | 'projectSettings'
-  | 'session';
+  | 'session'
+  | 'skill';
 
 export interface PermissionRule {
   toolName: string;

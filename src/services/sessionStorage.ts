@@ -143,11 +143,20 @@ export async function listAllSessions(): Promise<(SessionListEntry & { cwd: stri
           const filePath = join(fullPath, file);
           const fst = await stat(filePath);
 
-          // Quick first-prompt read
+          // Read the header line (real cwd) and first user prompt.
           let firstPrompt = '';
+          let cwd = '';
           try {
             const content = await readFile(filePath, 'utf-8');
             const lines = content.trim().split('\n');
+            if (lines.length > 0) {
+              try {
+                const header = JSON.parse(lines[0]!);
+                if (header.type === 'session' && typeof header.cwd === 'string') {
+                  cwd = header.cwd;
+                }
+              } catch { /* no/legacy header */ }
+            }
             for (const line of lines) {
               try {
                 const entry = JSON.parse(line);
@@ -164,7 +173,7 @@ export async function listAllSessions(): Promise<(SessionListEntry & { cwd: stri
 
           results.push({
             sessionId,
-            cwd: pDir.replace(/_/g, '/'), // Approximate reverse of sanitizePath
+            cwd, // Real cwd from the header line; empty for legacy transcripts.
             firstPrompt: firstPrompt || '(Empty)',
             messageCount: 0,
             createdAt: fst.birthtime.toISOString(),
@@ -191,34 +200,53 @@ interface WriteEntry {
 }
 let writeQueue: WriteEntry[] = [];
 let flushTimer: ReturnType<typeof setTimeout> | null = null;
+let drainPromise: Promise<void> | null = null;
 const FLUSH_INTERVAL_MS = 100;
 
 async function drainWriteQueue(): Promise<void> {
   const batch = writeQueue;
   writeQueue = [];
 
-  // Group by session file path
-  const byFile = new Map<string, string[]>();
+  // Group by session file path, retaining the real cwd for the header line.
+  const byFile = new Map<string, { cwd: string; sessionId: string; lines: string[] }>();
   for (const { cwd, sessionId, line } of batch) {
     const path = getSessionPath(cwd, sessionId);
-    const lines = byFile.get(path) || [];
-    lines.push(line);
-    byFile.set(path, lines);
+    const entry = byFile.get(path) ?? { cwd, sessionId, lines: [] };
+    entry.lines.push(line);
+    byFile.set(path, entry);
   }
 
-  for (const [path, lines] of byFile) {
+  for (const [path, entry] of byFile) {
     try {
       await mkdir(dirname(path), { recursive: true, mode: 0o700 });
-      await appendFile(path, lines.join('\n') + '\n', { mode: 0o600 });
+      // First write to a new session file records a header line with the real
+      // cwd, so `listAllSessions` never has to reverse the lossy dir name.
+      const header = existsSync(path)
+        ? ''
+        : `${JSON.stringify({ type: 'session', cwd: entry.cwd, sessionId: entry.sessionId })}\n`;
+      await appendFile(path, header + entry.lines.join('\n') + '\n', { mode: 0o600 });
     } catch { /* best-effort, e.g. filesystem full */ }
   }
 }
 
+/** Start a single-flight drain; a concurrent drain is never started. */
+function runDrain(): void {
+  if (drainPromise) return;
+  drainPromise = (async () => {
+    // Loop so entries that arrive while appending are picked up in the same
+    // serialized drain, keeping per-file append order (parentUuid chain) intact.
+    while (writeQueue.length > 0) {
+      await drainWriteQueue();
+    }
+  })();
+  void drainPromise.finally(() => { drainPromise = null; });
+}
+
 function scheduleFlush(): void {
   if (flushTimer) return;
-  flushTimer = setTimeout(async () => {
+  flushTimer = setTimeout(() => {
     flushTimer = null;
-    await drainWriteQueue();
+    runDrain();
   }, FLUSH_INTERVAL_MS);
 }
 
@@ -268,7 +296,11 @@ export async function flushSessionStorage(): Promise<void> {
     clearTimeout(flushTimer);
     flushTimer = null;
   }
-  await drainWriteQueue();
+  // Wait for any in-flight drain, then flush whatever remains.
+  if (drainPromise) await drainPromise;
+  while (writeQueue.length > 0) {
+    await drainWriteQueue();
+  }
 }
 
 /**

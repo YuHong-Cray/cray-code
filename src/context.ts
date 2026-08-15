@@ -91,6 +91,23 @@ export async function buildContext(input: BuildContextInput): Promise<ToolUseCon
   parts.push(`─── Session ───`);
   parts.push(`Permission mode: ${input.settings?.permissionMode ?? 'default'}`);
 
+  // 8. Available skills catalog — model-facing list so the model never has to
+  //    guess skill names. Mirrors DeepSeek Harness's `<available_skills>` frame.
+  const modelInvocableSkills = allSkills.filter((s) => s.disableModelInvocation !== true);
+  if (modelInvocableSkills.length > 0) {
+    parts.push('<system-reminder>');
+    parts.push('A skill is a reusable set of task-specific instructions. The following skills are available in this session:');
+    parts.push('<available_skills>');
+    for (const s of modelInvocableSkills) {
+      const description = (s.description ?? '').replace(/\s+/g, ' ').trim();
+      const when = s.whenToUse ? ` (Use when: ${s.whenToUse.replace(/\s+/g, ' ').trim()})` : '';
+      parts.push(`- \`${s.name}\`: ${description}${when}`);
+    }
+    parts.push('</available_skills>');
+    parts.push('If the user names a skill, or the task clearly matches a skill\'s description, call the `skill` tool with the exact skill name before taking task actions. Load all applicable skills, then follow their full instructions.');
+    parts.push('</system-reminder>');
+  }
+
   const { getDefaultPermissionContext } = await import('./types/permission.js');
 
   return {

@@ -10,6 +10,7 @@ import * as path from 'path';
 import { buildTool, type ToolDef, type ToolUseContext, type ToolResult } from '../Tool.js';
 import type { PermissionResult } from '../types/permission.js';
 import { getFileCache, setFileCache } from '../services/fileCache.js';
+import { assertWithinWorkspace, workspaceRoots } from '../utils/pathBoundary.js';
 
 export const READ_TOOL_NAME = 'read';
 
@@ -67,6 +68,18 @@ export const ReadTool = buildTool({
       };
     }
     const filePath = path.resolve(input.file_path);
+
+    // Workspace boundary: refuse reads outside the working directory.
+    try {
+      assertWithinWorkspace(filePath, workspaceRoots(context.cwd, context.permissionContext.workingDirectories));
+    } catch (err: any) {
+      return {
+        data: '',
+        content: `Read blocked: ${err.message}`,
+        isError: true,
+        title: 'Read Error',
+      };
+    }
 
     try {
       if (!existsSync(filePath)) {

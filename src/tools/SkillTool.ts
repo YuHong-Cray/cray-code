@@ -139,22 +139,15 @@ export const SkillTool = buildTool({
     // ─── Fork execution ────────────────────────────────────────
     if (isFork) {
       try {
-        const agentType = `skill-${skillName}`;
-
         const messages = await runSubAgent({
           description: `Running skill: ${skillName}`,
           prompt: finalContent || `Execute the '${skillName}' skill.`,
           agentType: 'general-purpose',
           model: skill.model,
-          context: {
-            ...context,
-            // Restrict tools for the sub-agent
-            permissionContext: {
-              ...context.permissionContext,
-              // Apply skill's allowedTools as the sub-agent's tool pool
-            },
-          },
+          context,
           background: false,
+          // Restrict the sub-agent's tool pool to the skill's allowlist.
+          allowedTools: skill.allowedTools,
         });
 
         const textResponse = messages
@@ -209,27 +202,36 @@ export const SkillTool = buildTool({
         let modified = ctx;
 
         if (skill.allowedTools && skill.allowedTools.length > 0) {
-          const allowedSet = new Set(skill.allowedTools);
-          // All known Cray Code built-in tool names
-          const allBuiltinToolNames = [
+          // Normalize allowlist names for case-insensitive matching.
+          const allowedSet = new Set(skill.allowedTools.map((t) => t.toLowerCase()));
+
+          // Enumerate the full visible tool set: built-ins plus connected MCP
+          // tools, so the restriction also covers MCP-provided tools.
+          const allToolNames = new Set<string>([
             'read', 'write', 'edit', 'bash', 'glob', 'grep',
             'web_fetch', 'web_search', 'skill', 'agent', 'task',
             'todo_write', 'ask_user_question',
             'enter_plan_mode', 'exit_plan_mode',
             'notebook_read', 'notebook_edit',
-          ];
+          ]);
+          for (const client of ctx.mcpClients.values()) {
+            for (const t of client.tools) allToolNames.add(t.name);
+          }
 
-          const allowRules = [...modified.permissionContext.alwaysAllowRules];
-          const denyRules = [...modified.permissionContext.alwaysDenyRules];
+          // Replace-not-append: drop any previous skill-scoped rules so a
+          // second skill invocation resets the restriction instead of stacking
+          // conflicting allow/deny rules. User/session rules are preserved.
+          const allowRules = [...modified.permissionContext.alwaysAllowRules].filter((r) => r.source !== 'skill');
+          const denyRules = [...modified.permissionContext.alwaysDenyRules].filter((r) => r.source !== 'skill');
 
-          for (const toolName of allBuiltinToolNames) {
-            if (allowedSet.has(toolName)) {
+          for (const toolName of allToolNames) {
+            if (allowedSet.has(toolName.toLowerCase())) {
               if (!allowRules.some((r) => r.toolName === toolName)) {
-                allowRules.push({ toolName, behavior: 'allow', source: 'session' });
+                allowRules.push({ toolName, behavior: 'allow', source: 'skill' });
               }
             } else {
               if (!denyRules.some((r) => r.toolName === toolName)) {
-                denyRules.push({ toolName, behavior: 'deny', source: 'session' });
+                denyRules.push({ toolName, behavior: 'deny', source: 'skill' });
               }
             }
           }
@@ -263,33 +265,5 @@ export const SkillTool = buildTool({
 
   renderToolUseMessage(input: Input): string {
     return `Using skill: ${input.skill}`;
-  },
-
-  async prompt(options?: { tools?: any[] }): Promise<string> {
-    // List available skills to guide the model
-    const bundled = getBundledSkills();
-    // Try to load disk skills (with best-effort caching)
-    let disk: import('../Tool.js').SkillInfo[] = [];
-    try {
-      const { loadAllSkills } = await import('../skills/loadSkillsDir.js');
-      disk = await loadAllSkills(process.cwd());
-    } catch { /* non-fatal */ }
-
-    const parts: string[] = [
-      '- SkillTool (SKILL): Execute a skill by name. Skills provide specialized capabilities and domain',
-      '  knowledge. When users reference a "slash command" or "/<name>", invoke the matching skill.',
-      '  IMPORTANT: Invoke a matching skill even for a 1% chance it applies. NEVER guess or invent',
-      '  skill names. Available skills:',
-    ];
-
-    for (const s of bundled) {
-      const when = s.whenToUse ? ` (Use when: ${s.whenToUse})` : '';
-      parts.push(`    /${s.name} — ${s.description}${when}`);
-    }
-    for (const s of disk) {
-      parts.push(`    /${s.name} — ${s.description} [disk]`);
-    }
-
-    return parts.join('\n');
   },
 });

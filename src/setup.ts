@@ -54,10 +54,23 @@ export async function runFirstTimeSetup(cwd?: string): Promise<CrayConfig> {
     // Step 2: Pick model
     const model = await pickModel(ask, provider, existing.model);
 
-    // Step 3: API key (if needed)
-    let apiKey = existing.apiKey;
+    // Step 3: API key (if needed). Prefer an environment-variable reference
+    // so the secret is never persisted into settings.json.
+    let apiKey = existing.apiKey ?? '';
+    let apiKeyEnv = existing.apiKeyEnv;
     if (KNOWN_PROVIDERS[provider]?.needsApiKey) {
-      apiKey = await askForApiKey(ask, provider, existing.apiKey);
+      const envName = process.env.CRAY_API_KEY
+        ? 'CRAY_API_KEY'
+        : process.env.DEEPSEEK_API_KEY
+          ? 'DEEPSEEK_API_KEY'
+          : undefined;
+      if (envName) {
+        apiKeyEnv = envName;
+        apiKey = '';
+        console.log(`\n  Using API key from environment variable ${envName} (not saved to disk).`);
+      } else {
+        apiKey = await askForApiKey(ask, provider, apiKey);
+      }
     }
 
     // Step 4: Base URL (if needed)
@@ -72,6 +85,7 @@ export async function runFirstTimeSetup(cwd?: string): Promise<CrayConfig> {
       provider,
       model,
       apiKey,
+      apiKeyEnv,
       baseUrl,
       setupComplete: true,
     };
@@ -83,6 +97,7 @@ export async function runFirstTimeSetup(cwd?: string): Promise<CrayConfig> {
     console.log(`  Provider:  ${KNOWN_PROVIDERS[provider]?.label ?? provider}`);
     console.log(`  Model:     ${model}`);
     if (apiKey) console.log(`  API Key:   ${maskApiKey(apiKey)}`);
+    else if (apiKeyEnv) console.log(`  API Key:   <from ${apiKeyEnv}>`);
     if (baseUrl) console.log(`  Base URL:  ${baseUrl}`);
     console.log('\n  Config saved to ~/.cray/settings.json');
     console.log('  You can re-run setup anytime with /setup');

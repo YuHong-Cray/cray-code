@@ -9,8 +9,12 @@ import type { PermissionResult } from '../types/permission.js';
 import { execFileSync, spawn, execSync } from 'child_process';
 import { existsSync } from 'fs';
 import { isSandboxEnabled, applySandbox } from '../utils/sandbox.js';
+import { hasShellMetacharacters, scrubEnvironment } from '../utils/shellSecurity.js';
 
 export const BASH_TOOL_NAME = 'bash';
+
+/** Hard cap on accumulated stdout+stderr for the streaming (spawn) path. */
+const MAX_SPAWN_OUTPUT_BYTES = 10 * 1024 * 1024; // 10MB
 
 // ─── Shell detection ──────────────────────────────────────────
 
@@ -77,9 +81,14 @@ export const BashTool = buildTool({
   },
 
   isReadOnly(input: Input): boolean {
+    // A command containing shell metacharacters can chain or redirect after a
+    // harmless prefix, so it can never be trusted as read-only.
+    const trimmed = input.command.trim();
+    if (hasShellMetacharacters(trimmed)) return false;
+
     // Heuristic: commands starting with read-only verbs
-    const readOnlyPrefixes = ['ls', 'cat', 'head', 'tail', 'grep', 'find', 'wc', 'du', 'df', 'ps', 'top', 'htop', 'who', 'w', 'uptime', 'uname', 'hostname', 'date', 'echo', 'pwd', 'env', 'printenv', 'which', 'whereis', 'type', 'stat', 'file', 'id', 'groups', 'getent', 'git status', 'git log', 'git diff', 'git branch', 'git show', 'npm list', 'npm view', 'node -v', 'node --version'];
-    const cmd = input.command.trim().toLowerCase();
+    const readOnlyPrefixes = ['ls', 'cat', 'head', 'tail', 'grep', 'find', 'wc', 'du', 'df', 'ps', 'top', 'htop', 'who', 'w', 'uptime', 'uname', 'hostname', 'date', 'echo', 'pwd', 'printenv', 'which', 'whereis', 'type', 'stat', 'file', 'id', 'groups', 'getent', 'git status', 'git log', 'git diff', 'git branch', 'git show', 'npm list', 'npm view', 'node -v', 'node --version'];
+    const cmd = trimmed.toLowerCase();
     return readOnlyPrefixes.some(prefix => cmd.startsWith(prefix));
   },
 
@@ -94,13 +103,14 @@ export const BashTool = buildTool({
 
   async checkPermissions(input: Input, context: any): Promise<PermissionResult> {
     const mode = context?.permissionContext?.mode ?? context?.mode ?? 'default';
-    if (mode === 'bypass') return { behavior: 'allow' };
 
-    // Always deny obviously dangerous commands
-    const blocklist = ['rm -rf /', 'dd if=', 'mkfs.', ':(){ :|:& };:', '> /dev/sda', 'fork bomb'];
-    if (blocklist.some(b => input.command.includes(b))) {
+    // Always deny obviously dangerous commands — even in bypass mode, so a
+    // catastrophic pattern is never silently executed.
+    if (bashSecurity.isDangerous(input.command)) {
       return { behavior: 'deny', message: 'Dangerous command blocked by Cray Code security.' };
     }
+
+    if (mode === 'bypass') return { behavior: 'allow' };
 
     if (this.isReadOnly?.(input)) {
       return { behavior: 'allow' };
@@ -140,12 +150,12 @@ export const BashTool = buildTool({
       try {
         // For simple commands without shell features, use execFileSync for safety
         // When shell is active, pass command as string to avoid DEP0190 warning
-        if (!command.includes('&&') && !command.includes('|') && !command.includes(';') && !command.includes('>') && !command.includes('<')) {
+        if (!hasShellMetacharacters(command)) {
           const result = shell
-            ? execSync(command, { cwd, timeout, encoding: 'utf-8', shell: shell as string | undefined, maxBuffer: 10 * 1024 * 1024 })
+            ? execSync(command, { cwd, timeout, encoding: 'utf-8', shell: shell as string | undefined, maxBuffer: 10 * 1024 * 1024, env: scrubEnvironment() })
             : (() => {
                 const [cmd, ...args] = parseCommandArgs(command);
-                return execFileSync(cmd, args, { cwd, timeout, encoding: 'utf-8', maxBuffer: 10 * 1024 * 1024 });
+                return execFileSync(cmd, args, { cwd, timeout, encoding: 'utf-8', maxBuffer: 10 * 1024 * 1024, env: scrubEnvironment() });
               })();
 
           const truncated = result.length > 100_000;
@@ -165,11 +175,16 @@ export const BashTool = buildTool({
           cwd,
           timeout,
           shell,
+          env: scrubEnvironment(),
+          // Detach on POSIX so `killProcessTree` can signal the whole process
+          // group (negative pid) and reach grandchildren the shell spawned.
+          detached: process.platform !== 'win32',
           stdio: ['ignore', 'pipe', 'pipe'],
         });
 
         let stdout = '';
         let stderr = '';
+        let outputOverflow = false;
         let killed = false;
 
         // Abort signal — kill process tree when cancelled
@@ -208,11 +223,20 @@ export const BashTool = buildTool({
         }, timeout);
 
         child.stdout.on('data', (chunk: Buffer) => {
+          if (outputOverflow) return;
           stdout += chunk.toString();
+          if (stdout.length + stderr.length > MAX_SPAWN_OUTPUT_BYTES) {
+            outputOverflow = true;
+            // Stop the flood: drop further chunks, let the command finish or time out.
+          }
         });
 
         child.stderr.on('data', (chunk: Buffer) => {
+          if (outputOverflow) return;
           stderr += chunk.toString();
+          if (stdout.length + stderr.length > MAX_SPAWN_OUTPUT_BYTES) {
+            outputOverflow = true;
+          }
         });
 
         child.on('close', (code) => {
@@ -221,7 +245,7 @@ export const BashTool = buildTool({
           if (resolved) return;
           resolved = true;
           const combined = stderr ? `[stderr]\n${stderr}\n[stdout]\n${stdout}` : stdout;
-          const truncated = combined.length > 100_000;
+          const truncated = combined.length > 100_000 || outputOverflow;
           const result = truncated ? combined.slice(0, 100_000) + '\n... [truncated]' : combined;
 
           resolve({
@@ -322,6 +346,16 @@ function killProcessTree(pid: number, signal: string = 'SIGTERM'): void {
       try {
         process.kill(pid, signal);
       } catch { /* already dead */ }
+
+      // Escalate to SIGKILL after a grace period to reap grandchildren that
+      // ignored SIGTERM; the spawn is detached so the group still exists.
+      if (signal === 'SIGTERM') {
+        const escalate = setTimeout(() => {
+          try { process.kill(-pid, 'SIGKILL'); } catch { /* group gone */ }
+          try { process.kill(pid, 'SIGKILL'); } catch { /* gone */ }
+        }, 3000);
+        escalate.unref?.();
+      }
     }
   } catch { /* ignore kill errors */ }
 }

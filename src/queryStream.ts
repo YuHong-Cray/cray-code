@@ -24,19 +24,18 @@ import type {
   TurnEndEvent,
 } from './types/events.js';
 import { buildToolPool } from './tools.js';
-import { hasPermissionsToUseTool } from './services/permissions.js';
+import { hasPermissionsToUseTool, clearSkillScopedRules } from './services/permissions.js';
 import { sanitizeContent } from './utils/contentSanitizer.js';
+import {
+  CHARS_PER_TOKEN as TOKEN_EST_CHARS,
+  AUTO_COMPACT_THRESHOLD,
+  MAX_TOOL_RESULT_CHARS,
+  COMPACT_KEEP_LAST,
+  COMPACT_MAX_RESULT,
+  COMPACT_MAX_OLD_RESULT,
+} from './constants/compaction.js';
 
 // ─── Constants ─────────────────────────────────────────────────────
-
-/** Rough estimate: 1 token ≈ 4 characters */
-const TOKEN_EST_CHARS = 4;
-
-/** Auto-compact when estimated tokens exceed this threshold */
-const AUTO_COMPACT_THRESHOLD = 36_000;
-
-/** Max chars per tool result before truncation */
-const MAX_TOOL_RESULT_CHARS = 8_000;
 
 /** Max retries for transient API errors (429, 503) */
 const MAX_API_RETRIES = 3;
@@ -119,10 +118,6 @@ function truncateResult(content: string, maxChars = MAX_TOOL_RESULT_CHARS): stri
  * older entries have their tool results truncated to COMPACT_MAX_OLD_RESULT
  * and recent entries to COMPACT_MAX_RESULT.
  */
-const COMPACT_KEEP_LAST = 10;
-const COMPACT_MAX_RESULT = 1500;
-const COMPACT_MAX_OLD_RESULT = 800;
-
 function compactConversation(conv: Array<{ role: string; content: any }>): void {
   const cutoff = Math.max(0, conv.length - COMPACT_KEEP_LAST);
   for (let i = 0; i < conv.length; i++) {
@@ -176,6 +171,10 @@ export async function* queryStream(
   const provider = modelConfig.provider;
   const model = input.model ?? modelConfig.model;
   const apiKey = modelConfig.apiKey;
+
+  // A skill's tool restriction is scoped to a single turn: clear leftover
+  // `source: 'skill'` rules before building the tool pool.
+  clearSkillScopedRules(context.permissionContext);
 
   /** Yield a done event with elapsed time pre-populated */
   function doneEvent(turns: number = 0): import('./types/events.js').DoneEvent {

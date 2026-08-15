@@ -11,6 +11,7 @@ import { z } from 'zod';
 import * as path from 'path';
 import { buildTool, type ToolUseContext, type ToolResult } from '../Tool.js';
 import { globFiles } from '../utils/ripgrep.js';
+import { assertWithinWorkspace, workspaceRoots } from '../utils/pathBoundary.js';
 
 export const GLOB_TOOL_NAME = 'glob';
 
@@ -46,6 +47,13 @@ export const GlobTool = buildTool({
 
   async call(input: Input, context: ToolUseContext): Promise<ToolResult<string[]>> {
     const searchDir = input.path ? path.resolve(input.path) : context.cwd;
+
+    // Workspace boundary: refuse searches outside the working directory.
+    try {
+      assertWithinWorkspace(searchDir, workspaceRoots(context.cwd, context.permissionContext.workingDirectories));
+    } catch (err: any) {
+      return { data: [], content: `Glob blocked: ${err.message}`, isError: true, title: 'Glob Error' };
+    }
 
     try {
       const { files, truncated } = await globFiles({

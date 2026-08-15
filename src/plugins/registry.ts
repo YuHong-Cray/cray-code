@@ -21,8 +21,8 @@
  *   /plugin info <name>       — show plugin details
  */
 
-import { existsSync, readdirSync, statSync, readFileSync, mkdirSync, writeFileSync, unlinkSync, rmdirSync } from 'fs';
-import { join, basename } from 'path';
+import { existsSync, readdirSync, statSync, lstatSync, readFileSync, mkdirSync, writeFileSync, unlinkSync, rmdirSync, renameSync } from 'fs';
+import { join, basename, dirname, isAbsolute } from 'path';
 import { homedir } from 'os';
 import { execFileSync } from 'child_process';
 import { pathToFileURL } from 'url';
@@ -157,21 +157,27 @@ export async function loadAllPlugins(projectRoot?: string): Promise<RegisteredPl
     if (loadedFromPaths.has(plugin.dir)) continue;
     if (plugins.has(plugin.manifest.name)) continue;
 
-    // Load hooks
+    // Load hooks — only when the manifest explicitly opts in. A plugin that
+    // ships hooks.js without declaring `"hooks": true` is treated as having no
+    // hooks, so an accidental or malicious hooks.js never runs silently.
     let hooks: PluginHooks | undefined;
     const hooksPath = join(plugin.dir, 'hooks.js');
-    if (existsSync(hooksPath)) {
+    if (existsSync(hooksPath) && plugin.manifest.hooks === true) {
       try {
         const hooksUrl = pathToFileURL(hooksPath).href;
         const mod = await import(hooksUrl);
         hooks = { ...mod };
-      } catch { /* hooks.js load error */ }
+      } catch { /* hooks.js load error — non-fatal, plugin still loads */ }
     }
 
     const registered: RegisteredPlugin = { ...plugin, hooks };
     registerPlugin(registered);
     results.push(registered);
   }
+
+  // Re-apply persisted enable/disable state so a disabled plugin stays
+  // disabled across restarts.
+  applyPluginState();
 
   return results;
 }
@@ -250,7 +256,8 @@ export function installPlugin(source: string, projectRoot?: string): {
       return installPluginFromUrl(source, destDir);
     }
 
-    const abs = join(process.cwd(), source);
+    // Resolve absolute paths correctly (path.join would mangle `/abs/path`).
+    const abs = isAbsolute(source) ? source : join(process.cwd(), source);
 
     // If the name looks like a plugin name (no path separators, no file extension),
     // and the local directory doesn't exist, treat it as a marketplace plugin.
@@ -699,7 +706,11 @@ export function removePlugin(name: string, projectRoot?: string): {
     const target = join(d, name);
     if (existsSync(target)) {
       rmDirSync(target);
-      plugins.delete(name);
+      // Remove by the actual registry key (manifest.name) rather than the
+      // directory name, which can differ and would leave a zombie entry.
+      for (const [key, p] of plugins) {
+        if (p.dir === target || key === name) plugins.delete(key);
+      }
       loadedFromPaths.delete(target);
       return { success: true, message: `Plugin "${name}" removed.` };
     }
@@ -735,8 +746,12 @@ function persistPluginState(name: string, enabled: boolean): void {
       try { state = JSON.parse(readFileSync(statePath, 'utf-8')); } catch { /* reset */ }
     }
     state[name] = enabled;
-    mkdirSync(join(statePath, '..'), { recursive: true });
-    writeFileSync(statePath, JSON.stringify(state, null, 2), 'utf-8');
+    const dir = dirname(statePath);
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    // Atomic write: tmp + rename so a crash mid-write cannot corrupt the file.
+    const tmp = join(dir, `plugin_state.json.${process.pid}.tmp`);
+    writeFileSync(tmp, JSON.stringify(state, null, 2), { encoding: 'utf-8', mode: 0o600 });
+    renameSync(tmp, statePath);
   } catch { /* non-fatal */ }
 }
 
@@ -767,7 +782,11 @@ function copyDirSync(src: string, dest: string): void {
   mkdirSync(dest, { recursive: true });
   for (const entry of readdirSync(src)) {
     const sp = join(src, entry), dp = join(dest, entry);
-    if (statSync(sp).isDirectory()) {
+    // lstat (not stat): skip symlinks so copying never follows a link out of
+    // the plugin or into an infinite recursion.
+    const st = lstatSync(sp);
+    if (st.isSymbolicLink()) continue;
+    if (st.isDirectory()) {
       copyDirSync(sp, dp);
     } else {
       writeFileSync(dp, readFileSync(sp));
@@ -779,7 +798,12 @@ function rmDirSync(dir: string): void {
   if (!existsSync(dir)) return;
   for (const entry of readdirSync(dir)) {
     const p = join(dir, entry);
-    if (statSync(p).isDirectory()) {
+    const st = lstatSync(p);
+    if (st.isSymbolicLink()) {
+      unlinkSync(p);
+      continue;
+    }
+    if (st.isDirectory()) {
       rmDirSync(p);
     } else {
       unlinkSync(p);

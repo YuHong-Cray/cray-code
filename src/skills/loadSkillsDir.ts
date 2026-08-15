@@ -192,33 +192,44 @@ export async function fetchSkillRegistry(): Promise<SkillRegistryEntry[]> {
 function parseSkillMarkdown(
   filename: string, content: string, filePath: string,
 ): SkillInfo | null {
-  const name = basename(filename, '.md');
+  let name = basename(filename, '.md');
   let description = '', model: string | undefined;
   let allowedTools: string[] | undefined;
   let context: 'inline' | 'fork' | undefined;
   let whenToUse: string | undefined;
+  let disableModelInvocation: boolean | undefined;
   let body = '';
 
   if (content.startsWith('---')) {
-    const endIdx = content.indexOf('---', 3);
+    // Require a closing delimiter on its own line; a broken frontmatter falls
+    // back to treating the whole file as the skill body instead of dropping it.
+    const endIdx = content.indexOf('\n---', 3);
     if (endIdx > 0) {
-      body = content.slice(endIdx + 3).trim();
+      body = content.slice(endIdx + 4).trim();
       for (const line of content.slice(3, endIdx).trim().split('\n')) {
         const ci = line.indexOf(':');
         if (ci < 0) continue;
-        const k = line.slice(0, ci).trim();
+        const k = line.slice(0, ci).trim().toLowerCase();
         const v = line.slice(ci + 1).trim().replace(/^["']|["']$/g, '');
         switch (k) {
+          case 'name': if (isValidSkillName(v)) name = v; break;
           case 'description': description = v; break;
           case 'model': model = v; break;
-          case 'when_to_use': whenToUse = v; break;
+          case 'when_to_use':
+          case 'when-to-use': whenToUse = v; break;
           case 'allowed_tools':
           case 'allowed-tools':
-            allowedTools = v.replace(/^\[|\]$/g, '').split(',').map(t => t.trim().replace(/^["']|["']$/g, '')).filter(Boolean);
+            allowedTools = parseAllowedTools(v);
             break;
           case 'context': if (v === 'inline' || v === 'fork') context = v; break;
+          case 'disable_model_invocation':
+          case 'disable-model-invocation':
+            disableModelInvocation = v === 'true' || v === 'yes' || v === '1';
+            break;
         }
       }
+    } else {
+      body = content.trim();
     }
   } else {
     body = content.trim();
@@ -228,10 +239,35 @@ function parseSkillMarkdown(
     description = body.split('\n')[0]?.replace(/^#+\s*/, '').trim() || name;
   }
 
-  // Extract base directory from file path
-  const baseDir = filePath ? filePath.slice(0, filePath.lastIndexOf('/') !== -1 ? filePath.lastIndexOf('/') : filePath.lastIndexOf('\\')).replace(/[/\\]SKILL\.md$/i, '') : undefined;
+  // Base directory for resolving skill-relative reference files.
+  const baseDir = dirname(filePath);
 
-  return { name, description, whenToUse, content: body, baseDir, allowedTools, model, context, source: 'disk' };
+  return {
+    name,
+    description,
+    whenToUse,
+    content: body,
+    baseDir,
+    allowedTools,
+    model,
+    context,
+    disableModelInvocation,
+    source: 'disk',
+  };
+}
+
+/** Kebab-case / dotted skill names; used to accept a frontmatter `name`. */
+function isValidSkillName(name: string): boolean {
+  return /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(name);
+}
+
+/** Parse an `allowed_tools` list, normalizing names to lowercase. */
+function parseAllowedTools(v: string): string[] {
+  return v
+    .replace(/^\[|\]$/g, '')
+    .split(',')
+    .map((t) => t.trim().replace(/^["']|["']$/g, '').toLowerCase())
+    .filter(Boolean);
 }
 
 export function discoverSkillDirsForPaths(paths: string[], projectRoot?: string): string[] {

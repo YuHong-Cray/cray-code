@@ -24,7 +24,7 @@ import CrayCode from './cray.js';
 import type { ContentBlock, Message } from './types/message.js';
 import { CRAY_TAGLINE, CRAY_VERSION, WELCOME_MESSAGE } from './branding/logo.js';
 import { runFirstTimeSetup } from './setup.js';
-import { loadConfig, isSetupComplete } from './utils/configStore.js';
+import { loadConfig, isSetupComplete, resolveApiKey } from './utils/configStore.js';
 
 const IMAGE_EXT_MAP: Record<string, string> = {
   png: 'image/png',
@@ -89,7 +89,7 @@ program
     if (!isSetupComplete()) {
       console.clear();
       const config = await runFirstTimeSetup();
-      if (!config.setupComplete || !config.apiKey) {
+      if (!config.setupComplete || !resolveApiKey(config)) {
         console.log('\n  Setup incomplete. Run `cray --setup` to try again.\n');
         process.exit(0);
       }
@@ -120,7 +120,7 @@ program
       cwd: options.dir ? resolve(options.dir) : process.cwd(),
       provider: config.provider,
       model: options.model ?? config.model,
-      apiKey: config.apiKey,
+      apiKey: resolveApiKey(config),
       baseUrl: config.baseUrl,
       permissionMode: (options.permission ?? config.permissionMode) as any,
       maxTurns: parseInt(options.maxTurns, 10),
@@ -198,7 +198,7 @@ async function runNonInteractive(options: any) {
     cwd: options.dir ? resolve(options.dir) : process.cwd(),
     provider: config.provider,
     model: options.model ?? config.model,
-    apiKey: config.apiKey,
+    apiKey: resolveApiKey(config),
     baseUrl: config.baseUrl,
     permissionMode: (options.permission ?? config.permissionMode) as any,
     maxTurns: parseInt(options.maxTurns, 10),

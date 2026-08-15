@@ -4,19 +4,25 @@
 
 import type { Message } from '../types/message.js';
 
+/** Match any compact marker produced by the compaction paths. */
+function isCompactMarker(m: Message): boolean {
+  const content = m.content;
+  if (typeof content === 'string') {
+    return content.includes('[CONTEXT COMPACT');
+  }
+  if (Array.isArray(content)) {
+    return content.some((c) => c.type === 'text' && (c.text ?? '').includes('[CONTEXT COMPACT'));
+  }
+  return false;
+}
+
 /**
  * Return messages after the last compact boundary marker.
- * For now, we return all messages since compact is not yet
- * integrated into the forked agent messaging path.
+ * Markers are matched by their `[CONTEXT COMPACT…]` content regardless of the
+ * message role, since compaction inserts them as user messages.
  */
 export function getMessagesAfterCompactBoundary(messages: Message[]): Message[] {
-  // Find the last compact marker
-  const lastCompactIndex = findLastIndex(messages, (m) =>
-    m.role === 'system' &&
-    typeof m.content === 'string' &&
-    m.content.includes('[COMPACT'),
-  );
-
+  const lastCompactIndex = findLastIndex(messages, isCompactMarker);
   if (lastCompactIndex >= 0) {
     return messages.slice(lastCompactIndex + 1);
   }

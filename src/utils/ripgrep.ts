@@ -51,7 +51,7 @@ export async function globFiles(opts: GlobOptions): Promise<GlobResult> {
 
 async function globFilesRg(opts: GlobOptions): Promise<GlobResult> {
   const maxResults = opts.maxResults ?? 100;
-  const args = ['--files', '--glob', opts.pattern, '--sort', 'modified', '--hidden', '--no-ignore'];
+  const args = ['--no-config', '--files', `--glob=${opts.pattern}`, '--sort', 'modified', '--hidden', '--no-ignore'];
   // Extract base directory if pattern has a leading dir component
   const base = extractGlobBase(opts.pattern, opts.cwd);
 
@@ -124,7 +124,9 @@ export async function grepSearch(opts: GrepOptions): Promise<GrepResult> {
 }
 
 async function grepSearchRg(opts: GrepOptions): Promise<GrepResult> {
-  const args: string[] = [];
+  // `--no-config` prevents a hostile RIPGREP_CONFIG_PATH from injecting flags
+  // (e.g. `--pre`) that would execute an arbitrary preprocessor.
+  const args: string[] = ['--no-config'];
 
   // Output mode
   if (opts.outputMode === 'files_with_matches') {
@@ -148,13 +150,13 @@ async function grepSearchRg(opts: GrepOptions): Promise<GrepResult> {
     // Handle brace patterns (preserve as-is) and comma-separated globs
     const globs = opts.glob.includes('{') ? [opts.glob] : opts.glob.split(/[,\s]+/).filter(Boolean);
     for (const g of globs) {
-      args.push('--glob', g.trim());
+      args.push(`--glob=${g.trim()}`);
     }
   }
 
   // File type filter
   if (opts.type) {
-    args.push('--type', opts.type);
+    args.push(`--type=${opts.type}`);
   }
 
   // Head limit (rg doesn't have it directly — limit lines post-hoc)

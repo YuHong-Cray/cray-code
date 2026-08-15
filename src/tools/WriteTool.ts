@@ -9,6 +9,7 @@ import * as path from 'path';
 import { buildTool, type ToolDef, type ToolUseContext, type ToolResult } from '../Tool.js';
 import type { PermissionResult } from '../types/permission.js';
 import { invalidateFileCache } from '../services/fileCache.js';
+import { assertWithinWorkspace, workspaceRoots } from '../utils/pathBoundary.js';
 
 export const WRITE_TOOL_NAME = 'write';
 
@@ -95,6 +96,18 @@ export const WriteTool = buildTool({
       };
     }
     const filePath = path.resolve(input.file_path);
+
+    // Workspace boundary: refuse writes outside the working directory.
+    try {
+      assertWithinWorkspace(filePath, workspaceRoots(context.cwd, context.permissionContext.workingDirectories));
+    } catch (err: any) {
+      return {
+        data: '',
+        content: `Write blocked: ${err.message}`,
+        isError: true,
+        title: 'Write Error',
+      };
+    }
 
     try {
       // Ensure parent directory exists

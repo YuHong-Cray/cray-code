@@ -13,6 +13,7 @@
  */
 
 import type { Message, ContentBlock, TokenUsage } from '../types/message.js';
+import { CHARS_PER_TOKEN } from '../constants/compaction.js';
 
 // ─── Types ────────────────────────────────────────────────────────────
 
@@ -34,9 +35,6 @@ export interface CompactResult {
 }
 
 // ─── Auto-Compact Trigger ───────────────────────────────────────────
-
-/** Rough estimate: 1 token ≈ 4 characters for English text */
-const CHARS_PER_TOKEN = 4;
 
 export function shouldAutoCompact(
   messages: Message[],

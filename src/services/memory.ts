@@ -11,9 +11,10 @@
  * Memories are auto-injected into the system prompt on each turn.
  */
 
-import { existsSync, readFileSync, readdirSync, mkdirSync, writeFileSync, unlinkSync } from 'fs';
+import { existsSync, readFileSync, readdirSync, mkdirSync, unlinkSync } from 'fs';
 import { join, basename } from 'path';
 import { homedir } from 'os';
+import { writeFileAtomicSync } from '../utils/atomicWrite.js';
 
 // ─── Types ───────────────────────────────────────────────────────────
 
@@ -47,6 +48,11 @@ export function getMemoryDirectories(projectRoot?: string): string[] {
 
 function getTypeDir(base: string, type: MemoryType): string {
   return join(base, type);
+}
+
+/** Sanitize a memory name into a safe filename, shared by save and delete. */
+function sanitizeMemoryName(name: string): string {
+  return name.replace(/[^a-zA-Z0-9一-鿿_-]/g, '-');
 }
 
 // ─── Load All Memories ─────────────────────────────────────────────
@@ -140,7 +146,7 @@ export function saveMemory(
   const typeDir = join(baseDir, type);
   mkdirSync(typeDir, { recursive: true, mode: 0o700 });
 
-  const safeName = name.replace(/[^a-zA-Z0-9一-鿿_-]/g, '-');
+  const safeName = sanitizeMemoryName(name);
   const filePath = join(typeDir, `${safeName}.md`);
 
   const frontmatter = [
@@ -153,7 +159,7 @@ export function saveMemory(
     content,
   ].join('\n');
 
-  writeFileSync(filePath, frontmatter, 'utf-8');
+  writeFileAtomicSync(filePath, frontmatter, 0o600);
   return { success: true, message: `Memory "${name}" saved as ${type}.`, path: filePath };
 }
 
@@ -163,8 +169,9 @@ export function deleteMemory(
   projectRoot?: string,
 ): { success: boolean; message: string } {
   const dirs = getMemoryDirectories(projectRoot);
+  const safeName = sanitizeMemoryName(name);
   for (const dir of dirs) {
-    const filePath = join(dir, type, `${name}.md`);
+    const filePath = join(dir, type, `${safeName}.md`);
     if (existsSync(filePath)) {
       unlinkSync(filePath);
       return { success: true, message: `Memory "${name}" deleted.` };

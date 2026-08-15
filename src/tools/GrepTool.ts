@@ -12,6 +12,7 @@ import { z } from 'zod';
 import * as path from 'path';
 import { buildTool, type ToolUseContext, type ToolResult } from '../Tool.js';
 import { grepSearch } from '../utils/ripgrep.js';
+import { assertWithinWorkspace, workspaceRoots } from '../utils/pathBoundary.js';
 
 export const GREP_TOOL_NAME = 'grep';
 
@@ -63,6 +64,13 @@ export const GrepTool = buildTool({
 
   async call(input: Input, context: ToolUseContext): Promise<ToolResult<string>> {
     const searchDir = input.path ? path.resolve(input.path) : context.cwd;
+
+    // Workspace boundary: refuse searches outside the working directory.
+    try {
+      assertWithinWorkspace(searchDir, workspaceRoots(context.cwd, context.permissionContext.workingDirectories));
+    } catch (err: any) {
+      return { data: '', content: `Grep blocked: ${err.message}`, isError: true, title: 'Grep Error' };
+    }
 
     try {
       const result = await grepSearch({

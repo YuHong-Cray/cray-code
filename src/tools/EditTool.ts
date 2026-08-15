@@ -9,6 +9,7 @@ import * as path from 'path';
 import { buildTool, type ToolDef, type ToolUseContext, type ToolResult } from '../Tool.js';
 import type { PermissionResult } from '../types/permission.js';
 import { invalidateFileCache } from '../services/fileCache.js';
+import { assertWithinWorkspace, workspaceRoots } from '../utils/pathBoundary.js';
 
 export const EDIT_TOOL_NAME = 'edit';
 
@@ -63,6 +64,18 @@ export const EditTool = buildTool({
       };
     }
     const filePath = path.resolve(input.file_path);
+
+    // Workspace boundary: refuse edits outside the working directory.
+    try {
+      assertWithinWorkspace(filePath, workspaceRoots(context.cwd, context.permissionContext.workingDirectories));
+    } catch (err: any) {
+      return {
+        data: '',
+        content: `Edit blocked: ${err.message}`,
+        isError: true,
+        title: 'Edit Error',
+      };
+    }
 
     try {
       const original = await readFile(filePath, 'utf-8');
