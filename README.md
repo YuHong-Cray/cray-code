@@ -8,6 +8,8 @@
 [![license](https://img.shields.io/npm/l/cray-code?color=blue)](LICENSE)
 [![node](https://img.shields.io/badge/node-%3E%3D18-brightgreen)](https://nodejs.org)
 
+![demo](docs/demo.gif)
+
 ---
 
 ## 为什么会有这个项目
