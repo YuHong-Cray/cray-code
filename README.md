@@ -53,6 +53,19 @@ cray "review 这个项目"   # 直接带任务启动
 
 ---
 
+## 服务器测试技能包
+
+如果你做服务器测试，可以配合安装
+[cray-server-test-skills](https://github.com/YuHong-Cray/cray-server-test-skills)：
+
+```bash
+git clone https://github.com/YuHong-Cray/cray-server-test-skills.git
+mkdir -p ~/.cray/skills && cp -r cray-server-test-skills/*/ ~/.cray/skills/
+```
+
+提供 Redfish 巡检、BMC SEL 分析、fio 存储基线、dmesg 硬件排查、兼容性矩阵五个技能。
+
+---
 ## 和 Claude Code 有什么区别
 
 **如果你只是想要一个开箱即用的产品，Claude Code 更好用，这个我承认。**
