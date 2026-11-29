@@ -1,316 +1,146 @@
 # 🦀 Cray Code
 
-> **A powerful, extensible AI agent framework for the terminal** — MCP, Skills, Sub-agents, and multi-provider LLM support.
+> **一个独立开发、可持续维护的终端 AI 编程 Agent。**
+> 支持 MCP、Skills、Sub-agent 与多模型接入，可完全跑在本地或任意 OpenAI 兼容端点。
 
-Cray Code is an AI coding assistant framework inspired by [Claude Code](https://claude.ai/code)'s architecture. It provides a unified tool interface, full [Model Context Protocol (MCP)](https://modelcontextprotocol.io) integration, a flexible skills system, sub-agent orchestration, and plugin extensibility — all running in a beautiful React/Ink terminal UI.
-
----
-
-## Features
-
-| Feature | Description |
-|---|---|
-| **🧠 Multi-Provider** | Anthropic, OpenAI, Ollama, OpenRouter, DeepSeek, or any OpenAI-compatible API |
-| **🔧 Unified Tool System** | All operations (file I/O, shell, MCP, agent, skill) share a single, uniform interface |
-| **🔌 MCP Integration** | Full [Model Context Protocol](https://modelcontextprotocol.io) support — stdio, SSE, WebSocket transports |
-| **📜 Skills System** | Bundled + disk-based skills with tool restrictions, model overrides, and `/skill` invocation |
-| **👾 Sub-Agent Support** | Spawn specialized child agents with constrained tool access, receive structured results |
-| **🧩 Plugin Architecture** | Extensible plugin system for commands, skills, MCP servers, and lifecycle hooks |
-| **💻 Rich Terminal UI** | Real-time thinking display, tool call visualization, React/Ink-based REPL |
-| **💾 Session Management** | Session persistence, resumption, and automatic context compaction |
-| **🔐 Permission System** | Four modes: `default`, `acceptEdits`, `bypass`, `plan` — fine-grained tool-level control |
-| **⚡ Stream & Async** | Async generator event loop, streaming LLM responses, concurrent background agents |
+[![npm version](https://img.shields.io/npm/v/cray-code?color=cb3837)](https://www.npmjs.com/package/cray-code)
+[![npm downloads](https://img.shields.io/npm/dm/cray-code)](https://www.npmjs.com/package/cray-code)
+[![license](https://img.shields.io/npm/l/cray-code?color=blue)](LICENSE)
+[![node](https://img.shields.io/badge/node-%3E%3D18-brightgreen)](https://nodejs.org)
 
 ---
 
-## Quick Start
+## 为什么会有这个项目
 
-### Prerequisites
+Claude Code 用起来很好，但它是闭源的。我想搞清楚一件事：
 
-- **Node.js** >= 18.0.0
-- **npm** (comes with Node.js)
+**一个能改代码的 Agent，底层到底是怎么工作的？** 工具调用怎么调度、上下文怎么裁剪、
+子 Agent 怎么隔离、MCP 协议怎么接进来？
 
-### Install
+所以从 2026 年 5 月开始，我利用业余时间自己写了一个。目前已经迭代 **40 个版本**，
+在 npm 上持续发布，代码全部开源。
+
+它不是一个玩具 demo。它是**能真正拿来干活**的终端 Agent。
+
+---
+
+## 30 秒上手
 
 ```bash
-# Install globally via npm
 npm install -g cray-code
 
-# Or install from the repo
-git clone https://github.com/WYH/cray-code.git
-cd cray-code
-npm install
-npm run build
+cray --setup        # 首次配置：选模型、填 API Key
+cray                # 开始交互
+cray "review 这个项目"   # 直接带任务启动
 ```
 
-### First Run
-
-```bash
-# Run the setup wizard (required first time)
-cray --setup
-
-# Start interactive session
-cray
-
-# Start with an initial prompt
-cray "Review the current codebase"
-
-# Run in a specific directory
-cray --dir /path/to/project
-```
+不需要 Docker、不需要注册账号、不需要联网验证。**填个 API Key 就能跑。**
 
 ---
 
-## Usage
+## 它能做什么
 
-### CLI Options
-
-| Option | Description |
+| 能力 | 说明 |
 |---|---|
-| `[prompt]` | First message to send, then stay interactive |
-| `-m, --model <model>` | Override the configured model |
-| `-d, --dir <directory>` | Working directory |
-| `-p, --permission <mode>` | Permission mode: `default`, `acceptEdits`, `bypass`, `plan` |
-| `-v, --verbose` | Enable verbose logging |
-| `--max-turns <number>` | Max agent loop turns (default: 25) |
-| `--resume <sessionId>` | Resume a previous conversation |
-| `--setup` | Re-run the setup wizard |
-| `--show-welcome` | Display the welcome banner and exit |
-| `--list-sessions` | List saved sessions and exit |
+| **🔌 MCP 协议** | 完整支持 stdio / SSE / WebSocket 三种传输，可接入任意 MCP Server |
+| **📜 Skills 系统** | 用 Markdown 定义技能，支持工具限制与模型覆盖，`/skill` 调用 |
+| **👾 Sub-Agent 编排** | 派生受限权限的子 Agent，结构化返回结果，避免无限递归 |
+| **🧠 多模型接入** | Anthropic / OpenAI / DeepSeek / Ollama / OpenRouter / 任意 OpenAI 兼容端点 |
+| **🔧 统一工具层** | 文件读写、Shell、MCP、Skill、Agent 全部走同一套 `ToolDef` 接口 |
+| **💾 会话持久化** | 会话保存、断点续跑、上下文自动压缩 |
+| **🔐 四级权限** | `default` / `acceptEdits` / `bypass` / `plan`，工具级精细控制 |
+| **⚡ 流式输出** | 实时显示思考过程与工具调用，Async generator 事件循环 |
 
-### Commands (Slash Commands)
+---
 
-Inside the interactive REPL, use `/` commands:
+## 和 Claude Code 有什么区别
+
+**如果你只是想要一个开箱即用的产品，Claude Code 更好用，这个我承认。**
+
+Cray Code 面向的是另外几类人：
+
+- **想研究 Agent 内部机制的人** —— 代码全开源，从工具调度到上下文管理都能读
+- **需要用私有模型或本地模型的人** —— 不绑定任何一家厂商，Ollama 本地跑也行
+- **想定制自己工作流的人** —— Skills 和 Plugin 是公开的扩展点，不用改源码
+- **在国内、对数据出境敏感的人** —— 可完全离线部署，不依赖任何云服务
+
+---
+
+## 技术架构
 
 ```
-/help          Show available commands
-/model         Change the active model
-/config        View or change configuration
-/setup         Re-run the setup wizard
-/sessions      List and manage sessions
-/clear         Clear the conversation
-/exit          Exit Cray Code
+┌─────────────────────────────────────────────────────┐
+│                   CrayCode 主控                       │
+│              （EventEmitter 编排层）                   │
+├─────────────────────────────────────────────────────┤
+│         │                │                │          │
+│    ┌────▼────┐     ┌─────▼─────┐    ┌────▼────┐     │
+│    │ 工具池   │     │  Agent 循环 │    │ Skills  │     │
+│    └────┬────┘     └─────┬─────┘    └────┬────┘     │
+│         │                │                │          │
+│    ┌────▼────────────────▼────────────────▼────┐     │
+│    │            Provider 层（多模型适配）        │     │
+│    │  Anthropic │ OpenAI │ DeepSeek │ Ollama   │     │
+│    └────────────────────┬────────────────────┘     │
+│                         │                           │
+│    ┌──────┐      ┌──────▼─────┐     ┌──────────┐   │
+│    │ MCP  │      │  Plugin    │     │ React/Ink│   │
+│    │Server│      │  Registry  │     │    TUI   │   │
+│    └──────┘      └────────────┘     └──────────┘   │
+└─────────────────────────────────────────────────────┘
 ```
 
-### Programmatic API
+**核心设计**：所有能力（文件、Shell、MCP、Skill、Sub-agent）都实现同一个 `ToolDef<Input, Output>` 接口。
+模型不需要知道工具在底层是什么，只需要知道它接受什么、返回什么。这让新增能力几乎没有成本。
 
-Use Cray Code as a library in your own projects:
+---
+
+## 常用命令
+
+```bash
+cray                          # 交互模式
+cray "帮我写个单元测试"          # 带任务启动
+cray --dir ./my-project       # 指定工作目录
+cray -p plan                  # 只给方案，不动文件
+cray --resume <sessionId>     # 恢复上次会话
+cray --list-sessions          # 列出所有会话
+```
+
+交互模式里用 `/` 命令：`/help` `/model` `/config` `/sessions` `/clear` `/exit`
+
+---
+
+## 作为库使用
 
 ```typescript
-import CrayCode from 'cray-code';
+import CrayCode from 'cray-code'
 
 const cray = new CrayCode({
   cwd: process.cwd(),
-  provider: 'anthropic',
-  model: 'claude-sonnet-4-6',
-  apiKey: process.env.ANTHROPIC_API_KEY,
+  provider: 'deepseek',
+  model: 'deepseek-chat',
+  apiKey: process.env.DEEPSEEK_API_KEY,
   permissionMode: 'default',
-});
+})
 
-await cray.initialize();
-
-const result = await cray.processMessage('Review this code');
-console.log(result.finalResponse);
-
-await cray.shutdown();
+await cray.initialize()
+const result = await cray.processMessage('Review this code')
+console.log(result.finalResponse)
+await cray.shutdown()
 ```
 
 ---
 
-## Architecture
+## 项目状态
 
-```
-┌──────────────────────────────────────────────────────┐
-│                    CrayCode Class                      │
-│  (Orchestrator — EventEmitter-based)                   │
-├──────────────────────────────────────────────────────┤
-│                        │                               │
-│     ┌──────────────────┼──────────────────┐            │
-│     ▼                  ▼                  ▼            │
-│  ┌──────┐     ┌──────────────┐    ┌──────────┐        │
-│  │ Tool │     │  Query Loop  │    │  Skills  │        │
-│  │ Pool │     │  (agent      │    │  System  │        │
-│  │      │     │   loop)      │    │          │        │
-│  └──┬───┘     └──────┬───────┘    └────┬─────┘        │
-│     │                │                 │              │
-│     ▼                ▼                 ▼              │
-│  ┌──────────────────────────────────────────┐         │
-│  │              Provider Layer               │         │
-│  │  Anthropic │ OpenAI │ Ollama │ OpenRouter │         │
-│  │                  DeepSeek │ Custom        │         │
-│  └──────────────────────────────────────────┘         │
-│                        │                               │
-│     ┌──────────────────┼──────────────────┐            │
-│     ▼                  ▼                  ▼            │
-│  ┌────────┐    ┌──────────────┐    ┌────────────┐     │
-│  │  MCP   │    │   Plugins   │    │  React/Ink │     │
-│  │Servers │    │             │    │  Terminal  │     │
-│  └────────┘    └──────────────┘    │    UI      │     │
-│                                    └────────────┘     │
-└──────────────────────────────────────────────────────┘
-```
+- **版本**：npm 上持续发布，当前 v1.3.9
+- **维护**：单人独立开发，从 2026 年 5 月至今
+- **问题反馈**：欢迎提 Issue，我会看
 
-### Core Components
-
-#### Tool System (`Tool.ts`)
-Every tool follows the same interface — file operations, shell commands, MCP calls, skills, and sub-agents all conform to `ToolDef<Input, Output>`. This uniform design means the LLM interacts with all capabilities through a single, predictable pattern.
-
-#### Query Loop (`query.ts`)
-The core agent loop uses an async generator pattern that yields typed `QueryEvent`s. The React/Ink UI consumes these events via `for-await` and renders real-time updates — thinking, tool calls, results, and errors.
-
-#### MCP Integration
-Full [Model Context Protocol](https://modelcontextprotocol.io) support via `@modelcontextprotocol/sdk`. Connect external tools dynamically — databases, APIs, file systems, and more — through stdio, SSE, or WebSocket transports.
-
-#### Skills System
-Skills are markdown files with frontmatter that define how the model should behave. They can restrict tools, override models, inject context, or spawn sub-agents. Skills are loaded from:
-- **Bundled** — built-in skills shipped with Cray Code
-- **Disk** — user-created skills in the project directory
-- **Plugin** — skills contributed by plugins
-
-#### Sub-Agent Support
-The `AgentTool` spawns child agents with constrained tool access, preventing infinite recursion while enabling complex parallel workflows. Sub-agents run in isolation with their own context and return structured results.
-
-#### Plugin Architecture
-Plugins extend Cray Code with custom commands, skills, MCP servers, and lifecycle hooks (`sessionStart`, `sessionEnd`). The plugin registry discovers and loads plugins at startup.
-
----
-
-## Configuration
-
-Configuration is stored in `~/.cray/settings.json`:
-
-```json
-{
-  "provider": "anthropic",
-  "model": "claude-sonnet-4-6",
-  "apiKey": "sk-...",
-  "baseUrl": "",
-  "setupComplete": true,
-  "permissionMode": "default",
-  "maxTurns": 25,
-  "verbose": false
-}
-```
-
-Environment variables:
-- `CRAY_API_KEY` — API key (overrides config)
-- `CRAY_MODEL` — Default model (overrides config)
-
----
-
-## Provider Support
-
-| Provider | Type | API Key Required |
-|---|---|---|
-| [Anthropic](https://anthropic.com) | Native | Yes |
-| [OpenAI](https://openai.com) | OpenAI-compatible | Yes |
-| [Ollama](https://ollama.ai) | OpenAI-compatible | No |
-| [OpenRouter](https://openrouter.ai) | OpenAI-compatible | Yes |
-| [DeepSeek](https://deepseek.com) | OpenAI-compatible | Yes |
-| Custom | OpenAI-compatible | Configurable |
-
----
-
-## Development
-
-```bash
-# Install dependencies
-npm install
-
-# Build TypeScript
-npm run build
-
-# Development mode (with hot-reload via tsx)
-npm run dev
-
-# Run tests
-node run_test.mjs
-```
-
-### Project Structure
-
-```
-cray-code/
-├── src/
-│   ├── index.ts          # CLI entry point & REPL
-│   ├── cray.ts           # Main orchestrator class
-│   ├── Tool.ts           # Core tool abstraction
-│   ├── tools.ts          # Tool registry & assembly
-│   ├── query.ts          # Agent loop (LLM calls + tool execution)
-│   ├── queryStream.ts    # Streaming variant
-│   ├── context.ts        # Tool context builder
-│   ├── setup.ts          # First-run setup wizard
-│   ├── tools/            # Built-in tool implementations
-│   ├── services/         # MCP, session, config, compaction services
-│   ├── commands/         # Slash command system
-│   ├── skills/           # Skills system (bundled + disk)
-│   ├── plugins/          # Plugin discovery & registry
-│   ├── screens/          # React/Ink terminal screens
-│   ├── types/            # TypeScript type definitions
-│   └── branding/         # Logo & theme
-├── dist/                 # Compiled output
-├── install.sh            # Unix installer
-├── install.ps1           # Windows installer
-├── package.json
-└── tsconfig.json
-```
-
-### Building & Publishing
-
-```bash
-# Build for production
-npm run build
-
-# Create npm tarball
-npm run pack:tarball
-
-# Create tarball and install locally
-npm run pack:install-local
-
-# Publish to npm
-npm publish
-```
-
----
-
-## Skills
-
-Skills are markdown-based instructions that guide the AI's behavior. They support:
-
-- **Tool restrictions** — limit the AI to specific tools
-- **Model overrides** — use a different model for specific tasks
-- **Context injection** — inject content inline or fork a sub-agent
-- **User invocation** — invoke via `/skill-name` in the REPL
-- **Argument substitution** — `{{arg}}` templates in skill content
-
-### Creating a Skill
-
-Create a `SKILL.md` file with frontmatter:
-
-```markdown
----
-name: my-skill
-description: Does something useful
-allowedTools: [read, write, bash]
-model: claude-sonnet-4-6
----
-
-Follow these instructions when this skill is active:
-1. Read the relevant files
-2. Analyze the problem
-3. Apply the fix
-```
+如果你觉得这个项目对你理解 AI Agent 有帮助，**给个 Star 就是最好的支持**。
 
 ---
 
 ## License
 
-MIT — see [LICENSE](LICENSE) for details.
-
----
-
-## Acknowledgements
-
-- Inspired by [Claude Code](https://claude.ai/code) by Anthropic
-- Built on [Model Context Protocol](https://modelcontextprotocol.io)
-- Terminal UI powered by [React](https://react.dev) & [Ink](https://github.com/vadimdemedes/ink)
+[MIT](LICENSE)
